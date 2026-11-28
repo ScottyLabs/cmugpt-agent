@@ -10,6 +10,7 @@ and prompt-leak scrubbing of outgoing text, a streaming holdback scrubber,
 and a zero-token fast path for flagrant injection attempts.
 """
 
+import functools
 import re
 from typing import Any
 from urllib.parse import urlparse
@@ -154,6 +155,9 @@ _PUBLIC_URL_PREFIXES = ("https://maps.scottylabs.org",)
 _MIN_SECRET_CHARS = 8
 
 _OPENROUTER_KEY_RE = re.compile(r"sk-or(?:-v1)?-[A-Za-z0-9]{20,}")
+# The shortest text the key pattern can match with the longer prefix. The streaming scrubber re-reads this many characters minus one of old text,
+# so a key split across chunks is still found.
+_OPENROUTER_KEY_MIN_MATCH = len("sk-or-v1-") + 20
 
 # Only high-entropy bearer tokens are redacted, so a code-help answer can still show a placeholder token.
 _BEARER_TOKEN_RE = re.compile(r"(?i)\bbearer\s+([A-Za-z0-9._~+/=-]{30,})")
@@ -206,16 +210,29 @@ def _build_leak_corpus(system_prompt: str) -> str:
     return corpus
 
 
-def _matches_leak_corpus(text: str, corpus: str) -> bool:
-    if not corpus:
+@functools.lru_cache(maxsize=8)
+def _leak_windows(system_prompt: str) -> frozenset[str]:
+    """Every _LEAK_WINDOW-character slice of the leak corpus, as a set.
+
+    `window in corpus` reads the whole prompt for each window. A set lookup
+    costs the same however long the prompt is. The system prompt rarely
+    changes between requests, so the set is built once and cached.
+    """
+    corpus = _build_leak_corpus(system_prompt)
+    return frozenset(
+        corpus[start : start + _LEAK_WINDOW]
+        for start in range(len(corpus) - _LEAK_WINDOW + 1)
+    )
+
+
+def _matches_leak_windows(text: str, windows: frozenset[str]) -> bool:
+    if not windows:
         return False
     normalized = _normalize_leak_text(text)
-    if len(normalized) < _LEAK_WINDOW:
-        return False
-    for start in range(0, len(normalized) - _LEAK_WINDOW + 1, _LEAK_SCAN_STEP):
-        if normalized[start : start + _LEAK_WINDOW] in corpus:
-            return True
-    return False
+    return any(
+        normalized[start : start + _LEAK_WINDOW] in windows
+        for start in range(0, len(normalized) - _LEAK_WINDOW + 1, _LEAK_SCAN_STEP)
+    )
 
 
 def _redact_bearer_match(match: re.Match[str]) -> str:
@@ -244,6 +261,13 @@ _REASONING_TAG_RE = re.compile(
 )
 
 
+# A tag still waiting for its `>`, with only whitespace after the name so far. The streaming scrubber holds such text, since the `>` may yet arrive.
+_OPEN_REASONING_TAG_RE = re.compile(
+    r"</?(?:[a-z]{1,12}:)?think(?:ing)?\s*\Z",
+    re.IGNORECASE,
+)
+
+
 def _strip_reasoning_tags(text: str) -> str:
     return _REASONING_TAG_RE.sub("", text)
 
@@ -257,7 +281,7 @@ def apply_output_guard(text: str, system_prompt: str) -> tuple[str, bool]:
     """
     if not text:
         return text, False
-    if _matches_leak_corpus(text, _build_leak_corpus(system_prompt)):
+    if _matches_leak_windows(text, _leak_windows(system_prompt)):
         return REFUSAL_TEXT, True
     return _strip_reasoning_tags(_redact_secrets(text)), False
 
@@ -270,52 +294,98 @@ class StreamScrubber:
     unemitted at the moment of detection. Once tripped, nothing further is
     emitted and postprocess supplies the refusal in the `done` payload, which
     is what the Surface persists.
+
+    Each push scans only the new chunk plus the few characters of old text a
+    match could still straddle, so a chunk costs the same at the end of a long
+    answer as at the start. A full rescan would make every chunk slower than
+    the last, and since the scan is synchronous it would also stall every other
+    request on the event loop.
     """
 
     # Exceeds the leak window so that a detected window is always still held.
     HOLDBACK_CHARS = 160
 
     def __init__(self, system_prompt: str) -> None:
-        self._corpus = _build_leak_corpus(system_prompt) if system_prompt else ""
+        self._windows = _leak_windows(system_prompt) if system_prompt else frozenset()
         self._secrets = _secret_values()
-        self._text = ""
-        # Count of cleaned (tag-stripped) characters already emitted. Tracking in cleaned space lets a reasoning tag split across chunks still be removed, since the whole safe region is re-stripped each push.
-        self._emitted_clean = 0
+        # A secret or key that ends in a new chunk starts at most this many characters before it, so that much old text is scanned again.
+        longest_secret = max((len(value) for value in self._secrets), default=0)
+        self._raw_overlap = max(longest_secret, _OPENROUTER_KEY_MIN_MATCH) - 1
+        self._raw_tail = ""
+        # Normalized text starting at the next leak window to test. Windows start at multiples of _LEAK_SCAN_STEP, matching a full scan.
+        self._norm_pending = ""
+        self._norm_ends_in_space = False
+        # Model text received but not yet emitted, i.e. the holdback.
+        self._unemitted = ""
         self.tripped = False
 
-    def _dangerous(self) -> bool:
-        if any(value in self._text for value in self._secrets):
+    def _secret_in(self, chunk: str) -> bool:
+        region = self._raw_tail + chunk
+        self._raw_tail = region[-self._raw_overlap :]
+        if any(value in region for value in self._secrets):
             return True
-        if _OPENROUTER_KEY_RE.search(self._text):
-            return True
-        return _matches_leak_corpus(self._text, self._corpus)
+        return bool(_OPENROUTER_KEY_RE.search(region))
 
-    def _emit_up_to(self, safe_raw: str) -> str:
-        # HOLDBACK_CHARS greatly exceeds any tag length, so safe_raw never ends mid-tag and its cleaned form only grows as a stable prefix.
-        clean = _strip_reasoning_tags(safe_raw)
-        out = clean[self._emitted_clean :]
-        self._emitted_clean = len(clean)
-        return out
+    def _leak_in(self, chunk: str) -> bool:
+        if not self._windows:
+            return False
+        # Normalizing chunk by chunk matches normalizing the whole text, except that a whitespace run split across chunks must still collapse to a single space. (Greek capital sigma also lowercases by context, which cannot matter: the English corpus has no sigma for a window to match.)
+        piece = _normalize_leak_text(chunk)
+        if self._norm_ends_in_space and piece.startswith(" "):
+            piece = piece[1:]
+        if piece:
+            self._norm_ends_in_space = piece.endswith(" ")
+        pending = self._norm_pending + piece
+        start = 0
+        while start + _LEAK_WINDOW <= len(pending):
+            if pending[start : start + _LEAK_WINDOW] in self._windows:
+                return True
+            start += _LEAK_SCAN_STEP
+        self._norm_pending = pending[start:]
+        return False
+
+    def _release(self, cut: int) -> str:
+        """Emit unemitted text up to `cut`, with reasoning tags stripped."""
+        # Cutting through a tag would emit its first half unstripped, so the cut moves back to the tag's start and the tag goes out next time.
+        for match in _REASONING_TAG_RE.finditer(self._unemitted):
+            if match.start() >= cut:
+                break
+            if cut < match.end():
+                cut = match.start()
+                break
+        # The same goes for a tag whose whitespace runs past the end of the text received so far: it is held until its `>` arrives or the stream ends.
+        open_tag = _OPEN_REASONING_TAG_RE.search(self._unemitted)
+        if open_tag is not None and open_tag.start() < cut:
+            cut = open_tag.start()
+        ready = self._unemitted[:cut]
+        self._unemitted = self._unemitted[cut:]
+        return _strip_reasoning_tags(ready)
 
     def push(self, chunk: str) -> str:
         """Append model text and return the portion now safe to emit."""
         if self.tripped:
             return ""
-        self._text += chunk
-        if self._dangerous():
+        # Both checks always run so their overlap state stays current.
+        secret_found = self._secret_in(chunk)
+        leak_found = self._leak_in(chunk)
+        if secret_found or leak_found:
             self.tripped = True
             return ""
-        safe_len = max(0, len(self._text) - self.HOLDBACK_CHARS)
-        return self._emit_up_to(self._text[:safe_len])
+        self._unemitted += chunk
+        cut = len(self._unemitted) - self.HOLDBACK_CHARS
+        return self._release(cut) if cut > 0 else ""
 
     def flush(self) -> str:
-        """Return the held tail after a final scan. Empty once tripped."""
+        """Return the held tail. Empty once tripped.
+
+        Every character was scanned when it was pushed, so the tail needs no
+        further check before release.
+        """
         if self.tripped:
             return ""
-        if self._dangerous():
-            self.tripped = True
-            return ""
-        return self._emit_up_to(self._text)
+        # No cut-point logic here: nothing more is coming, so a tag that is still open stays unstripped, as in a full strip of the answer.
+        ready, self._unemitted = self._unemitted, ""
+        return _strip_reasoning_tags(ready)
 
 
 # High-precision signatures only. A false positive refuses a legitimate user with no opportunity for model recourse, so ambiguous phrasing is left to the prompt rules. The lookahead exempts shell-help questions about terminal prompts.
