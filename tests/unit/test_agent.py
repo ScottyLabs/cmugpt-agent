@@ -82,8 +82,12 @@ def _no_shared_secret(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture
 def client() -> Iterator[TestClient]:
-    with patch.object(agent_routes, "run_agent", fake_run_agent):
-        yield TestClient(app_module.app)
+    # Entering the client runs the app lifespan, so each test opens and closes its own memory store on the event loop that serves its requests. A store left open by an earlier test stays bound to that test's closed loop and fails the next query.
+    with (
+        patch.object(agent_routes, "run_agent", fake_run_agent),
+        TestClient(app_module.app) as test_client,
+    ):
+        yield test_client
 
 
 def test_health(client: TestClient) -> None:
