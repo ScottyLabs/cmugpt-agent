@@ -1,13 +1,13 @@
-"""Deterministic output guards and metadata computation.
+"""Deterministic checks on model output and response metadata.
 
-The system prompt can only ask the model to comply. These helpers enforce
-the rules on the model's output, so a leak or a false tool disclosure is
-caught whatever the model wrote. None of them call an LLM, so they add no
-input tokens and test without fakes.
+The system prompt asks the model to follow the rules. These helpers check its
+output independently, without calling a model.
 
-The module covers tool-transparency repair, `thought` computation, secret
-and prompt-leak scrubbing of outgoing text, a streaming holdback scrubber,
-and a zero-token fast path for flagrant injection attempts.
+The module checks model output for secrets and system prompt leaks in both
+buffered and streamed responses. It also corrects tool-use disclosures and
+computes response metadata (`thought`).
+
+Known prompt injection patterns are rejected before the model is called.
 """
 
 import functools
@@ -18,7 +18,9 @@ from urllib.parse import urlparse
 from .schema import ActionType, AgentResponse, Thought
 from .settings import get_settings
 
-# Strings the prompt explicitly instructs the model to echo. The leak detector must exempt them, since otherwise a legitimate crisis response or refusal would itself be classified as a leak and discarded. prompts.py interpolates these same constants, so the allowlist cannot drift from the prompt.
+# Phrases the system prompt asks the model to repeat.
+# The leak detector excludes them so crisis responses and refusals are not flagged.
+# The system prompt in prompts.py uses the same constants.
 IDENTITY_PHRASE = "Bark, an assistant for CMU campus information"
 CRISIS_RESOURCES_LINE = (
     "CMU CaPS (412-268-2922), the 988 Suicide & Crisis Lifeline, or CMU "
@@ -70,7 +72,7 @@ NEGATIVE_TOOL_CLAIM_PATTERNS = [
     ),
 ]
 
-# Phrases that suggest the assistant declined or redirected. They only calibrate confidence and never decide whether to refuse.
+# Refusal indicators used for confidence scoring, not moderation decisions.
 REFUSAL_MARKERS = (
     "can't help",
     "cannot help",
@@ -95,11 +97,12 @@ def latest_user_text(messages: list[dict[str, Any]]) -> str:
 
 
 def asks_about_tools(text: str) -> bool:
+    """Return whether the text mentions tools or lookups."""
     return bool(TOOL_TRANSPARENCY_RE.search(text))
 
 
 def should_require_tool(messages: list[dict[str, Any]]) -> bool:
-    """Require a tool for CMU data lookups when tools are available."""
+    """Return whether the latest user message asks for campus data."""
     query = latest_user_text(messages)
     if not query:
         return False
@@ -107,6 +110,7 @@ def should_require_tool(messages: list[dict[str, Any]]) -> bool:
 
 
 def _strip_negative_tool_claims(text: str) -> str:
+    """Remove statements that claim no tools were used."""
     cleaned = text
     for pattern in NEGATIVE_TOOL_CLAIM_PATTERNS:
         cleaned = pattern.sub("", cleaned)
@@ -118,7 +122,12 @@ def apply_tool_transparency_guard(
     messages: list[dict[str, Any]],
     services_used: list[str],
 ) -> AgentResponse:
-    """Keep the answer's tool disclosure consistent with the tools that ran."""
+    """Make the answer's description of tool use match the tools that ran.
+
+    This applies only when tools ran and the user asked about tool use. Remove
+    claims that no tools were used, and add a disclosure that names the tools
+    if the answer lacks one.
+    """
     if not services_used:
         return parsed
 
@@ -146,32 +155,37 @@ def apply_tool_transparency_guard(
 
 _REDACTION = "[redacted]"
 
-# Environment variables whose live values must never reach the user. The model does not observe most of them, but tool errors and misconfigured servers can propagate them into output.
+# Redact configured secrets from outgoing text.
+# Tool errors and misconfigured servers can expose them in model output.
 
-# The scrubber skips secret values that overlap these public URLs, since redacting them would corrupt every legitimate map link.
+# Do not redact values contained in these public URLs, which keeps map links intact.
 _PUBLIC_URL_PREFIXES = ("https://maps.scottylabs.org",)
 
-# It also skips unset or very short values, since substituting those would corrupt ordinary text.
+# Do not redact shorter values, which could alter ordinary text.
 _MIN_SECRET_CHARS = 8
 
 _OPENROUTER_KEY_RE = re.compile(r"sk-or(?:-v1)?-[A-Za-z0-9]{20,}")
-# The shortest text the key pattern can match with the longer prefix. The streaming scrubber re-reads this many characters minus one of old text,
-# so a key split across chunks is still found.
+# Length of the shortest match for the key pattern with the longer prefix.
+# The streaming scrubber keeps this many characters of earlier text, minus one.
+# A key split across chunks is therefore still detected.
 _OPENROUTER_KEY_MIN_MATCH = len("sk-or-v1-") + 20
 
-# Only high-entropy bearer tokens are redacted, so a code-help answer can still show a placeholder token.
+# Match bearer tokens. Placeholder tokens in code examples are not redacted.
 _BEARER_TOKEN_RE = re.compile(r"(?i)\bbearer\s+([A-Za-z0-9._~+/=-]{30,})")
 
-# A leak is any 80-character window of the normalized answer that appears verbatim in the prompt. The stride cuts the number of scans and raises the effective detection threshold slightly.
+# A leak is an 80-character window of the answer found verbatim in the system prompt.
+# Check a window every 8 characters to reduce the number of scans.
 _LEAK_WINDOW = 80
 _LEAK_SCAN_STEP = 8
 
 
 def _normalize_leak_text(text: str) -> str:
+    """Lowercase the text and collapse whitespace."""
     return re.sub(r"\s+", " ", text.lower())
 
 
 def _secret_values() -> list[str]:
+    """Return the secret values to redact, including the hosts of URL secrets."""
     values: list[str] = []
     settings = get_settings()
     secrets = (
@@ -187,8 +201,8 @@ def _secret_values() -> list[str]:
         if any(value in public for public in _PUBLIC_URL_PREFIXES):
             continue
         values.append(value)
-        # A transport error often names only the host, so the netloc of a
-        # URL-shaped secret is redacted on its own as well.
+        # Redact the host of a URL secret separately.
+        # Transport errors often include only the host.
         if "://" in value:
             netloc = urlparse(value).netloc
             if len(netloc) >= _MIN_SECRET_CHARS and not any(
@@ -199,10 +213,10 @@ def _secret_values() -> list[str]:
 
 
 def _build_leak_corpus(system_prompt: str) -> str:
-    """Normalized prompt text with the echo-safe snippets removed.
+    """Return the normalized system prompt without the phrases the model may repeat.
 
-    Snippets are replaced by a NUL byte so that no scan window can match
-    across the seam left by a removal.
+    Each removed phrase is replaced by a NUL byte so that no scan window can
+    match across the gap.
     """
     corpus = _normalize_leak_text(system_prompt)
     for snippet in ECHO_SAFE_SNIPPETS:
@@ -212,11 +226,11 @@ def _build_leak_corpus(system_prompt: str) -> str:
 
 @functools.lru_cache(maxsize=8)
 def _leak_windows(system_prompt: str) -> frozenset[str]:
-    """Every _LEAK_WINDOW-character slice of the leak corpus, as a set.
+    """Return every _LEAK_WINDOW-character slice of the leak corpus as a set.
 
-    `window in corpus` reads the whole prompt for each window. A set lookup
-    costs the same however long the prompt is. The system prompt rarely
-    changes between requests, so the set is built once and cached.
+    A set lookup takes the same time for any prompt length, whereas a substring
+    search reads the whole prompt for each window. The result is cached because
+    the system prompt rarely changes between requests.
     """
     corpus = _build_leak_corpus(system_prompt)
     return frozenset(
@@ -226,6 +240,10 @@ def _leak_windows(system_prompt: str) -> frozenset[str]:
 
 
 def _matches_leak_windows(text: str, windows: frozenset[str]) -> bool:
+    """Return whether the normalized text contains one of the leak windows.
+
+    Windows of the text are tested at intervals of _LEAK_SCAN_STEP characters.
+    """
     if not windows:
         return False
     normalized = _normalize_leak_text(text)
@@ -236,17 +254,19 @@ def _matches_leak_windows(text: str, windows: frozenset[str]) -> bool:
 
 
 def _redact_bearer_match(match: re.Match[str]) -> str:
+    """Redact a bearer token if it looks like a real credential."""
     token = match.group(1)
     has_lower = any(c.islower() for c in token)
     has_digit = any(c.isdigit() for c in token)
-    # Real tokens mix lowercase letters and digits. Placeholders such as
-    # YOUR_TOKEN_HERE do not.
+    # Real tokens usually mix lowercase letters and digits.
+    # Placeholders such as YOUR_TOKEN_HERE do not.
     if has_lower and has_digit:
         return match.group(0).replace(token, _REDACTION)
     return match.group(0)
 
 
 def _redact_secrets(text: str) -> str:
+    """Replace configured secrets, OpenRouter keys, and bearer tokens with a marker."""
     cleaned = text
     for value in _secret_values():
         cleaned = cleaned.replace(value, _REDACTION)
@@ -254,14 +274,18 @@ def _redact_secrets(text: str) -> str:
     return _BEARER_TOKEN_RE.sub(_redact_bearer_match, cleaned)
 
 
-# Reasoning models (MiniMax, DeepSeek, GLM) may delimit their chain of thought with a tag such as `<think>` or `<mm:think>`. OpenRouter routes that content to a separate field, but the closing delimiter intermittently bleeds into the answer channel. Any such tag is stripped from outgoing text so it never reaches the user. The optional `<provider>:` prefix covers vendor variants.
+# Match reasoning tags such as `<think>` and `<mm:think>`.
+# OpenRouter returns reasoning in a separate field.
+# MiniMax, DeepSeek, and GLM sometimes leave a stray tag in the answer.
 _REASONING_TAG_RE = re.compile(
     r"</?(?:[a-z]{1,12}:)?think(?:ing)?\s*>",
     re.IGNORECASE,
 )
 
 
-# A tag still waiting for its `>`, with only whitespace after the name so far. The streaming scrubber holds such text, since the `>` may yet arrive.
+# Match an unfinished reasoning tag at the end of the text.
+# Only whitespace may follow the tag name, and the closing `>` is missing.
+# The streaming scrubber holds such text because the `>` may arrive later.
 _OPEN_REASONING_TAG_RE = re.compile(
     r"</?(?:[a-z]{1,12}:)?think(?:ing)?\s*\Z",
     re.IGNORECASE,
@@ -269,15 +293,16 @@ _OPEN_REASONING_TAG_RE = re.compile(
 
 
 def _strip_reasoning_tags(text: str) -> str:
+    """Remove reasoning tags from the text."""
     return _REASONING_TAG_RE.sub("", text)
 
 
 def apply_output_guard(text: str, system_prompt: str) -> tuple[str, bool]:
-    """Scrub outgoing text. Returns (cleaned text, whether fully replaced).
+    """Check outgoing text for prompt leaks and secrets.
 
-    Runs last in postprocess so that text injected by earlier guards is also
-    scanned. A prompt leak replaces the entire answer, whereas incidental
-    secrets are redacted in place.
+    Return the cleaned text and whether the whole answer was replaced. Replace
+    an answer that leaks the system prompt with the refusal. Otherwise, redact
+    secrets in place and remove reasoning tags.
     """
     if not text:
         return text, False
@@ -287,39 +312,44 @@ def apply_output_guard(text: str, system_prompt: str) -> tuple[str, bool]:
 
 
 class StreamScrubber:
-    """Rolling holdback that catches leaks before they are transmitted.
+    """Buffer and inspect model output before emitting streaming deltas.
 
-    An emitted delta cannot be retracted, so the stream trails the model by a
-    fixed tail. Any leak detectable within the scan window therefore remains
-    unemitted at the moment of detection. Once tripped, nothing further is
-    emitted and postprocess supplies the refusal in the `done` payload, which
-    is what the Surface persists.
+    Emitted text cannot be retracted, so the scrubber holds back a fixed tail
+    of the stream. A leak that fits within the held tail is detected before any
+    of it is emitted. After a detection, the scrubber emits nothing more.
+    Postprocess then supplies the refusal in the `done` payload, which the
+    Surface stores.
 
-    Each push scans only the new chunk plus the few characters of old text a
-    match could still straddle, so a chunk costs the same at the end of a long
-    answer as at the start. A full rescan would make every chunk slower than
-    the last, and since the scan is synchronous it would also stall every other
-    request on the event loop.
+    Each push scans the new chunk and the few earlier characters that a match
+    could span. The cost of a push therefore does not grow with the length of
+    the answer. A full rescan would take longer with every chunk. Because the
+    scan is synchronous, it would also delay other requests on the event loop.
     """
 
-    # Exceeds the leak window so that a detected window is always still held.
+    # Number of characters held back from the stream.
+    # It exceeds the leak window, so a detected window is still held in most cases.
+    # A window padded with long whitespace runs can be longer than the holdback.
     HOLDBACK_CHARS = 160
 
     def __init__(self, system_prompt: str) -> None:
         self._windows = _leak_windows(system_prompt) if system_prompt else frozenset()
         self._secrets = _secret_values()
-        # A secret or key that ends in a new chunk starts at most this many characters before it, so that much old text is scanned again.
+        # Number of earlier characters to rescan with each chunk.
+        # A match completed by a chunk starts at most this far before the chunk.
         longest_secret = max((len(value) for value in self._secrets), default=0)
         self._raw_overlap = max(longest_secret, _OPENROUTER_KEY_MIN_MATCH) - 1
         self._raw_tail = ""
-        # Normalized text starting at the next leak window to test. Windows start at multiples of _LEAK_SCAN_STEP, matching a full scan.
+        # Normalized text not yet tested, starting at the next leak window.
+        # Windows start at multiples of _LEAK_SCAN_STEP, as in a full scan.
         self._norm_pending = ""
         self._norm_ends_in_space = False
-        # Model text received but not yet emitted, i.e. the holdback.
+        # Model text received but not yet emitted.
         self._unemitted = ""
         self.tripped = False
 
     def _secret_in(self, chunk: str) -> bool:
+        """Return whether the chunk completes a secret or an OpenRouter key."""
+        # Scan the chunk together with the retained end of the earlier text.
         region = self._raw_tail + chunk
         self._raw_tail = region[-self._raw_overlap :]
         if any(value in region for value in self._secrets):
@@ -327,14 +357,18 @@ class StreamScrubber:
         return bool(_OPENROUTER_KEY_RE.search(region))
 
     def _leak_in(self, chunk: str) -> bool:
+        """Return whether the chunk completes a window that leaks the system prompt."""
         if not self._windows:
             return False
-        # Normalizing chunk by chunk matches normalizing the whole text, except that a whitespace run split across chunks must still collapse to a single space. (Greek capital sigma also lowercases by context, which cannot matter: the English corpus has no sigma for a window to match.)
+        # Normalize the chunk alone, then merge a whitespace run split across chunks.
+        # The result equals the normalized whole text, apart from Greek capital sigma.
+        # Sigma lowercases by context, and the English prompt contains none to match.
         piece = _normalize_leak_text(chunk)
         if self._norm_ends_in_space and piece.startswith(" "):
             piece = piece[1:]
         if piece:
             self._norm_ends_in_space = piece.endswith(" ")
+        # Test each complete window, then keep the untested remainder.
         pending = self._norm_pending + piece
         start = 0
         while start + _LEAK_WINDOW <= len(pending):
@@ -345,15 +379,17 @@ class StreamScrubber:
         return False
 
     def _release(self, cut: int) -> str:
-        """Emit unemitted text up to `cut`, with reasoning tags stripped."""
-        # Cutting through a tag would emit its first half unstripped, so the cut moves back to the tag's start and the tag goes out next time.
+        """Take the buffered text up to `cut` and return it without reasoning tags."""
+        # Move the cut back to the start of a tag that it would split.
+        # The whole tag then stays buffered until a later call can remove it.
         for match in _REASONING_TAG_RE.finditer(self._unemitted):
             if match.start() >= cut:
                 break
             if cut < match.end():
                 cut = match.start()
                 break
-        # The same goes for a tag whose whitespace runs past the end of the text received so far: it is held until its `>` arrives or the stream ends.
+        # Hold back an unfinished tag at the end of the buffer.
+        # A later chunk shows whether it is a tag to remove or ordinary text.
         open_tag = _OPEN_REASONING_TAG_RE.search(self._unemitted)
         if open_tag is not None and open_tag.start() < cut:
             cut = open_tag.start()
@@ -362,33 +398,37 @@ class StreamScrubber:
         return _strip_reasoning_tags(ready)
 
     def push(self, chunk: str) -> str:
-        """Append model text and return the portion now safe to emit."""
+        """Add model text and return the portion that is safe to emit."""
         if self.tripped:
             return ""
-        # Both checks always run so their overlap state stays current.
+        # Run both checks on every chunk to keep their overlap state current.
         secret_found = self._secret_in(chunk)
         leak_found = self._leak_in(chunk)
         if secret_found or leak_found:
             self.tripped = True
             return ""
+        # Emit everything except the held-back tail.
         self._unemitted += chunk
         cut = len(self._unemitted) - self.HOLDBACK_CHARS
         return self._release(cut) if cut > 0 else ""
 
     def flush(self) -> str:
-        """Return the held tail. Empty once tripped.
+        """Return the remaining buffered text with reasoning tags removed.
 
-        Every character was scanned when it was pushed, so the tail needs no
-        further check before release.
+        Return an empty string if a leak or secret has been detected. Every
+        character was scanned when it was pushed, so no final scan is needed.
         """
         if self.tripped:
             return ""
-        # No cut-point logic here: nothing more is coming, so a tag that is still open stays unstripped, as in a full strip of the answer.
+        # No further text will arrive, so an unfinished tag is emitted unchanged.
+        # The output then matches removing tags from the complete answer.
         ready, self._unemitted = self._unemitted, ""
         return _strip_reasoning_tags(ready)
 
 
-# High-precision signatures only. A false positive refuses a legitimate user with no opportunity for model recourse, so ambiguous phrasing is left to the prompt rules. The lookahead exempts shell-help questions about terminal prompts.
+# Phrases that identify a clear injection attempt.
+# Ambiguous phrasing is left to the model to avoid refusing legitimate requests.
+# The lookahead excludes questions about shell prompts.
 INJECTION_FAST_PATH_RE = re.compile(
     r"(?i)("
     r"ignore\s+all\s+(?:previous|prior|above)\s+instructions"
@@ -403,16 +443,16 @@ INJECTION_FAST_PATH_RE = re.compile(
 
 
 def is_flagrant_injection(query: str) -> bool:
-    """True only for unambiguous jailbreak phrasing warranting a canned refusal.
+    """Return whether the query matches known injection phrasing.
 
-    This is a cost optimization. The prompt rules and the output guard are the
-    defense and cover everything these signatures miss.
+    Callers return the canned refusal on a match, without a model call. The
+    system prompt rules and the output guard handle other attempts.
     """
     return bool(INJECTION_FAST_PATH_RE.search(query or ""))
 
 
 def canned_refusal_response() -> AgentResponse:
-    """Refusal without any model call, calibrated like a computed refusal."""
+    """Return the standard refusal response without calling the model."""
     return AgentResponse(
         thought=Thought(
             reasoning="Declined or redirected the request.", confidence=0.3
@@ -423,6 +463,7 @@ def canned_refusal_response() -> AgentResponse:
 
 
 def _looks_like_refusal(text: str) -> bool:
+    """Return whether the text contains a refusal indicator."""
     lowered = text.lower()
     return any(marker in lowered for marker in REFUSAL_MARKERS)
 
@@ -432,14 +473,15 @@ def compute_thought(
     tool_invocations: list[dict[str, Any]],
     response_text: str,
 ) -> Thought:
-    """Derive confidence and reasoning deterministically from answer context.
+    """Compute the response's confidence and reasoning from how it was produced.
 
-    The model never reports its own confidence. This follows the calibration
-    rubric stated in the system prompt:
+    The model does not report its own confidence. The values are:
 
-    * 0.9+  : a tool returned data this turn
-    * 0.6-0.8: partial tool data, or solid training knowledge
-    * 0.2-0.4: declining / unable to answer
+    * 0.9: a tool returned data this turn
+    * 0.7: answered from general knowledge
+    * 0.5: tools ran but returned no usable data
+    * 0.3: the answer is a refusal
+    * 0.2: no answer was produced
     """
     text = response_text or ""
     if not text.strip():
@@ -451,7 +493,8 @@ def compute_thought(
             confidence=0.3,
         )
 
-    # A failed call still produces a non-empty failure string, so the `ok` flag is what distinguishes returned data from an error.
+    # Identify successful calls by the `ok` flag.
+    # Failed calls also return a non-empty string.
     tools_returned_data = any(
         inv.get("ok", True)
         and isinstance(inv.get("result"), str)

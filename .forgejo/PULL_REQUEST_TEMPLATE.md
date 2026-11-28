@@ -1,18 +1,24 @@
 <!-- Lines like this one are hidden when the description is rendered. Fill in each section below and delete any that does not apply. -->
 
+<!-- Open this pull request against `staging`. Only release pull requests target `main`. -->
+
 ## Summary
 
-<!-- What changes and why, in one or two sentences. Write "Closes #<Issue Number>" if there is an issue. -->
+<!-- Briefly describe what changed and why. Write "Closes #<Issue Number>" if the change resolves an issue. -->
 
 ## Changes
 
-<!-- For a prompt or tool change, add the query you used to check it. -->
+<!-- List each change on its own line. -->
 
 -
 
+## Testing
+
+<!-- Describe how you verified the change. Include the query and response, before-and-after measurements, or steps a reviewer can follow to reproduce the result. If the unit tests are sufficient, say so. -->
+
 ## AI use
 
-<!-- Tick one. Whatever the level, you have read and verified every line. -->
+<!-- Select the level of AI assistance used. Review and verify all submitted changes regardless of the selection. -->
 
 - [ ] None
 - [ ] Minor: autocomplete or suggestions for a few lines
@@ -22,12 +28,12 @@
 
 ## Checklist
 
-<!-- Tick each item before requesting review. If one does not apply, leave it unticked and say why in the summary. -->
+<!-- Tick each item before requesting review, and delete any that do not apply. Tests, formatting, linting, type checks, and secret scanning are not listed because CI runs them. -->
 
-- [ ] `DATABASE_URL="" uv run pytest` passes
-- [ ] `uv run pytest evals` run, if prompts or tool selection changed
-- [ ] Hooks pass (`nix develop --command prek run --all-files`)
-- [ ] README updated if a variable, route, or command changed
-- [ ] No secrets, keys, or `.env` values in the diff
-- [ ] Commits follow Conventional Commits, one change each, rebased onto `main`
-- [ ] Title written like a commit subject
+- [ ] Selected `staging` as the target branch
+- [ ] Tested the changes locally and documented the testing steps
+- [ ] Added unit tests for new functionality and regression tests for bug fixes, as applicable
+- [ ] Reviewed the entire diff for unintended changes, secrets, and `.env` values
+- [ ] Followed Conventional Commits in the title and every commit subject
+- [ ] Ran `uv run pytest evals` if prompts or tool selection changed
+- [ ] Updated the README and `.env.example` if any variables, routes, or commands changed

@@ -1,22 +1,19 @@
-"""The LangGraph control flow of the Bark agent.
+"""LangGraph control flow for the Bark Agent.
 
-One compiled `StateGraph` serves both HTTP endpoints, `/agent/respond` and
-`/agent/respond/stream`. The model writes plain Markdown and proposes the
-campus map by calling the local maps_show_map tool. Deterministic nodes
-validate that proposal, fall back to query inference, and write cmu_maps,
-services_used, and thought into graph state.
+A single compiled `StateGraph` serves both `/agent/respond` and
+`/agent/respond/stream`. The model writes plain Markdown and requests a campus
+map by calling the local maps_show_map tool. Deterministic nodes validate that
+request and set cmu_maps, services_used, and thought in the graph state.
 
-Graph shape: ``START -> recall -> agent``. From ``agent`` the run goes
-``-> tools -> agent`` when the model requested tool calls, or
-``-> postprocess -> END`` for the final answer. ``postprocess`` schedules
-the background memory-learn task before it emits ``done``, so a client that
-disconnects right after the final event cannot cancel it.
+The graph runs ``START -> recall -> agent``. From ``agent`` it continues to
+``tools`` and back to ``agent`` while the model requests tool calls, then to
+``postprocess`` and ``END`` for the final answer.
 
 Streaming uses LangGraph's custom stream channel. Nodes emit typed events
 through the injected `writer`, and the public entry points forward them as
-``(event_name, data)`` tuples matching the SSE contract (``status``,
-``map``, ``delta``, ``done``, ``error``). A non-streaming ``ainvoke`` run
-drops the writes.
+``(event_name, data)`` tuples that match the SSE contract (``status``, ``map``,
+``memory``, ``delta``, ``done``, ``error``). A non-streaming ``ainvoke`` run
+discards the events.
 """
 
 from __future__ import annotations
@@ -81,21 +78,22 @@ logger = logging.getLogger(__name__)
 StreamEvent = tuple[str, dict[str, Any]]
 
 
-# Safety limits. Each is set high enough that ordinary conversations never reach it, so there is nothing here to tune: a limit engages only on anomalous input.
-
-# Tool results are resent on every subsequent pass. Twelve thousand characters covers every current CMU tool result, including the 9k full dining list, so the cap engages only if a tool starts returning much more. The marker prevents the model from presenting a truncated list as complete.
+# Maximum number of characters retained from each tool result.
+# Tool results are included in subsequent model calls, so the cap limits input costs.
+# The full dining list currently contains about 9,000 characters.
 _TOOL_RESULT_MAX_CHARS = 12_000
+# Marker that tells the model a truncated result is incomplete.
 _TOOL_RESULT_TRUNCATION_MARKER = (
     "\n[Result truncated. More entries exist beyond this point.]"
 )
 
 
 class AgentState(TypedDict):
-    """Shared state threaded through the graph."""
+    """State shared by the graph nodes."""
 
     messages: Annotated[list[AnyMessage], add_messages]
     query: str
-    # Memory namespace owner and owner of the daily token budget for this run.
+    # Owner of the memory namespace and the daily token budget for this run.
     user_id: str | None
     memory_block: str
     tool_invocations: Annotated[list[dict[str, Any]], operator.add]
@@ -103,15 +101,16 @@ class AgentState(TypedDict):
     response_text: str
     streamed: bool
     response_payload: dict[str, Any]
-    # Tool groups the user switched off in the Surface. Their tools are already unbound. Postprocess reads this to keep the map embed off too.
+    # Tool groups the user disabled in the Surface. Their tools are not bound.
+    # Postprocess also omits the map when maps are disabled.
     disabled_tools: list[str]
-    # Completed tool rounds. Only the pass-usage log line reads it.
+    # Track completed tool rounds for usage logging.
     tool_rounds: Annotated[int, operator.add]
-    # Persists across passes so that a subsequent clean pass cannot clear a detection.
+    # Preserve leak detection across model passes.
     leak_detected: Annotated[bool, operator.or_]
 
 
-# Background memory-extraction tasks run detached from the response. Python discards a task nothing refers to, so references are held here until each task completes.
+# Keep strong references to background memory tasks until they complete.
 _BACKGROUND_TASKS: set[asyncio.Task[Any]] = set()
 
 
@@ -127,14 +126,16 @@ class _Node(Protocol):
 
 
 async def drain_background_tasks(timeout: float = 15.0) -> None:
-    """Finish in-flight memory learning before the database pool closes.
+    """Wait for pending memory extraction tasks before the database pool closes.
 
-    Bounded wait so shutdown cannot hang on a stuck model request.
+    Cancel tasks that are still running after `timeout` seconds. This keeps a
+    stalled model request from blocking shutdown.
     """
     tasks = list(_BACKGROUND_TASKS)
     if not tasks:
         return
     done, pending = await asyncio.wait(tasks, timeout=timeout)
+    # Cancel tasks that did not finish in time.
     if pending:
         logger.warning(
             "cancelling %d background memory task(s) after shutdown timeout",
@@ -146,6 +147,7 @@ async def drain_background_tasks(timeout: float = 15.0) -> None:
 
 
 def _message_text(message: AnyMessage | AIMessageChunk | None) -> str:
+    """Return the text content of a message."""
     if message is None:
         return ""
     content = message.content
@@ -162,6 +164,7 @@ def _message_text(message: AnyMessage | AIMessageChunk | None) -> str:
 
 
 def _fallback_response(text: str, confidence: float = 0.8) -> AgentResponse:
+    """Build a plain response that carries only text."""
     return AgentResponse(
         thought=Thought(reasoning="Direct response", confidence=confidence),
         action=ActionType.RESPOND,
@@ -172,21 +175,21 @@ def _fallback_response(text: str, confidence: float = 0.8) -> AgentResponse:
 
 
 def _had_tool_round(messages: list[AnyMessage]) -> bool:
-    """True once this run has executed any tool round, memory tools included.
+    """Return whether this run has completed a tool round, including memory tools.
 
-    Sanitized history contains only user/assistant turns, so a ToolMessage can
-    only come from this run.
+    Sanitized history contains only user and assistant messages, so any
+    ToolMessage comes from the current run.
     """
     return any(isinstance(message, ToolMessage) for message in messages)
 
 
 def _record_pass_usage(state: AgentState, gathered: AIMessageChunk) -> None:
-    """Charge one model pass to the user's daily budget and log it.
+    """Record one model pass against the user's daily token budget and log it.
 
-    Falls back to a characters/4 estimate so the budget remains enforceable
-    when the stream carries no usage metadata. The log line is what allows
-    the caps and thresholds to be tuned from production data.
+    Estimate usage as one token per four characters when the stream carries no
+    usage metadata. The log line provides data for tuning the limits.
     """
+    # Use reported usage when available, and estimate from text length otherwise.
     usage = getattr(gathered, "usage_metadata", None) or {}
     estimated = not usage.get("total_tokens")
     if estimated:
@@ -206,11 +209,12 @@ def _record_pass_usage(state: AgentState, gathered: AIMessageChunk) -> None:
     try:
         record_usage(state.get("user_id"), total)
     except Exception:
-        # An in-flight answer must not be interrupted, but a silent failure here would disable the budget, so it is logged explicitly.
+        # Log the failure without interrupting the response.
         logger.exception("token budget recording failed")
 
 
 def _truncate_tool_result(result: str) -> str:
+    """Truncate a tool result to the maximum length and mark it as truncated."""
     if len(result) <= _TOOL_RESULT_MAX_CHARS:
         return result
     return result[:_TOOL_RESULT_MAX_CHARS] + _TOOL_RESULT_TRUNCATION_MARKER
@@ -219,14 +223,19 @@ def _truncate_tool_result(result: str) -> str:
 def _build_agent_node(
     model: ChatOpenAI, tools: list[BaseTool], maps_enabled: bool
 ) -> _Node:
+    """Build the node that calls the model and streams its reply."""
     bound = model.bind_tools(tools) if tools else model
     bound_required = model.bind_tools(tools, tool_choice="required") if tools else model
-    # Forcing a tool call applies only to CMU data lookups, so memory tools are not counted. A tool is recognized as a memory tool by the marker build_memory_tools sets, never by its name, so an MCP tool that happens to be named "remember" still counts as a data tool.
+    # Forcing a tool call requires at least one data tool.
+    # Identify internal memory tools by metadata rather than name.
+    # An MCP tool named "remember" still counts as a data tool.
     has_data_tools = any(not is_internal_memory_tool(tool) for tool in tools)
 
     async def agent_node(state: AgentState, writer: StreamWriter) -> dict[str, Any]:
         query = state["query"]
-        # A tool call is forced only while the full toolset is bound. With a group disabled, `tool_choice="required"` could push the model into an unrelated tool, wasting a call and misreporting how the answer was sourced. The latch must also count memory-only rounds, since services_used stays empty for those, and a second forced pass would again pick an unrelated tool or loop to the recursion limit.
+        # Require a tool call on the first pass of a campus data query.
+        # With a tool group disabled, a forced call could select an unrelated tool.
+        # Any completed tool round ends forcing, including a memory-only round.
         force_tool = (
             has_data_tools
             and not normalize_disabled_groups(state.get("disabled_tools"))
@@ -235,18 +244,22 @@ def _build_agent_node(
         )
         runnable = bound_required if force_tool else bound
 
-        # Inject recalled memory as a second system message. It is never persisted into the Surface's message history.
+        # Add recalled memory as a second system message for this model call.
+        # The memory is not stored in the conversation history.
         call_messages = state["messages"]
         memory_block = state.get("memory_block") or ""
         if memory_block:
             base, *rest = call_messages
             call_messages = [base, SystemMessage(content=memory_block), *rest]
 
-        # Buffer, instead of live-streaming, the passes whose text postprocess may repair: forced tool passes (the preamble is not the final answer) and map queries (false "couldn't look up" claims get stripped). With
-        # CMUMaps off there is no map to contradict, so map queries stream normally.
+        # Buffer forced tool passes and map responses that may need correction.
+        # Forced tool passes may contain preliminary text rather than the final answer.
+        # Postprocess removes false lookup-failure claims from map responses.
+        # Map queries stream normally when maps are disabled.
         suppress_stream = force_tool or (maps_enabled and query_has_map_intent(query))
 
-        # Live deltas cannot be retracted, so they trail the scrubber's holdback. Buffered passes are instead scanned in postprocess.
+        # Scan streamed text before emitting each delta.
+        # Emitted text cannot be retracted. Buffered passes are scanned in postprocess.
         scrubber: StreamScrubber | None = None
         if not suppress_stream:
             prompt_text = (
@@ -255,6 +268,8 @@ def _build_agent_node(
             scrubber = StreamScrubber(prompt_text)
         withheld_notice_sent = False
 
+        # Stream the model's reply and accumulate its chunks.
+        # Stop emitting text once a tool call begins or the scrubber detects a leak.
         gathered: AIMessageChunk | None = None
         saw_tool_call = False
         streamed_any = False
@@ -279,7 +294,7 @@ def _build_agent_node(
         if gathered is None:
             gathered = AIMessageChunk(content="")
 
-        # Flush the held tail on every exit path. Otherwise the final characters of a preamble preceding a tool call would be lost.
+        # Emit the remaining buffered text, even when the pass ends in a tool call.
         if scrubber is not None:
             tail = scrubber.flush()
             if tail:
@@ -296,6 +311,7 @@ def _build_agent_node(
             tool_calls=gathered.tool_calls,
         )
 
+        # Record the response text only after the final model pass.
         if gathered.tool_calls:
             writer({"event": "status", "data": {"text": "Checking CMU tools..."}})
             return {"messages": [final_message], "leak_detected": leak_detected}
@@ -311,12 +327,11 @@ def _build_agent_node(
 
 
 def _tool_failure_notice(name: str, maps_enabled: bool) -> str:
-    """Model-facing replacement for a failed tool result.
+    """Return the message the model receives in place of a failed tool result.
 
-    The raw MCP error names internal hosts and reports an infrastructure
-    problem the user cannot act on, so relaying it verbatim produces answers
-    that narrate a failure instead of answering. Routing failures are
-    additionally invisible to the user, since the map is attached regardless.
+    Raw MCP errors can name internal hosts and describe infrastructure problems
+    the user cannot act on. Routing failures use a separate message when maps
+    are enabled, because the response still includes a campus map.
     """
     if maps_enabled and is_routing_tool(name):
         return (
@@ -333,8 +348,10 @@ def _tool_failure_notice(name: str, maps_enabled: bool) -> str:
 
 
 def _build_tools_node(tools: list[BaseTool], maps_enabled: bool = True) -> _Node:
+    """Build the node that runs the tool calls the model requested."""
     tools_by_name = {tool.name: tool for tool in tools}
-    # Tools this request built via build_memory_tools. Only these are trusted. An MCP tool that is merely named "remember" remains untrusted below.
+    # Identify internal memory tools by their metadata.
+    # Results from external MCP tools remain untrusted.
     internal_memory_names = {
         tool.name for tool in tools if is_internal_memory_tool(tool)
     }
@@ -347,6 +364,7 @@ def _build_tools_node(tools: list[BaseTool], maps_enabled: bool = True) -> _Node
         new_invocations: list[dict[str, Any]] = []
         new_services: list[str] = []
 
+        # Run each requested tool and collect its result.
         for call in tool_calls:
             name = call["name"]
             args = call.get("args") or {}
@@ -363,7 +381,8 @@ def _build_tools_node(tools: list[BaseTool], maps_enabled: bool = True) -> _Node
             else:
                 try:
                     if is_memory_tool:
-                        # Internal memory tools are plain local tools: invoke with bare args, and unpack the remember tool's dict so the chip event can carry the stored fact.
+                        # Internal memory tools take plain arguments.
+                        # The remember tool returns the fields for the memory event.
                         raw = await tool.ainvoke(args)
                         if name == REMEMBER_TOOL and isinstance(raw, dict):
                             raw_message = raw.get("message")
@@ -385,8 +404,8 @@ def _build_tools_node(tools: list[BaseTool], maps_enabled: bool = True) -> _Node
                         else:
                             result = raw if isinstance(raw, str) else str(raw)
                     else:
-                        # Invoking with the full tool call returns a
-                        # ToolMessage, whose `status` reports MCP errors structurally. Reading that flag avoids inferring failure from result text.
+                        # Pass the full tool call to receive a ToolMessage.
+                        # Its `status` field reports MCP errors.
                         raw = await tool.ainvoke(
                             {
                                 "name": name,
@@ -401,25 +420,30 @@ def _build_tools_node(tools: list[BaseTool], maps_enabled: bool = True) -> _Node
                         else:
                             result = raw if isinstance(raw, str) else str(raw)
                 except ToolException as exc:
-                    # Server-authored errors are data the model requires, for example "no building with that id".
+                    # Return server-reported errors to the model as tool data.
+                    # For example, "no building with that id".
                     result = f"Tool '{name}' returned an error: {exc}"
                     failed = True
                 except Exception:  # noqa: BLE001 - surface as tool data
                     if is_memory_tool:
-                        # Raw exception text can expose database connection details. The full error is logged and a generic message is sent onward.
+                        # Return a generic message and log the details.
+                        # Exception text can include database connection details.
                         logger.warning("memory tool %s failed", name, exc_info=True)
                         result = "The memory operation failed; nothing was changed."
                         memory_op_failed = True
                     else:
-                        # Transport errors embed internal URLs and hosts, so the model receives a generic string and the detail is confined to server logs.
+                        # Return a generic message and log the details.
+                        # Transport errors can include internal URLs.
                         logger.exception("tool %s failed", name)
                         result = f"Tool '{name}' failed."
                         failed = True
 
             if is_memory_tool:
-                # Internal tool results are this module's own trusted confirmations, so they are never listed as user-facing services. The Surface renders the `memory` event as a chip, shown only when stored memory actually changed.
-                # A forget call that removed nothing (no match, ambiguity,
-                # or awaiting the user's confirmation) must not emit the removed-memory chip.
+                # Memory tools are not reported as services.
+                # Emit a `memory` event only when stored memory changed.
+                # The Surface displays the event as a chip.
+                # A forget call that removes nothing emits no event.
+                # This covers unmatched, ambiguous, and unconfirmed requests.
                 no_op_forget = name == FORGET_TOOL and (
                     result.startswith("No matching memory")
                     or result.startswith("Nothing was forgotten yet")
@@ -438,15 +462,15 @@ def _build_tools_node(tools: list[BaseTool], maps_enabled: bool = True) -> _Node
                 new_messages.append(ToolMessage(content=result, tool_call_id=call_id))
                 continue
 
-            # The invocation record keeps the raw result, which the map guard reads. Only the model's copy is replaced on failure.
+            # Record the raw result for the map guard.
+            # On failure, only the model's copy is replaced.
             new_invocations.append(
                 {"name": name, "arguments": args, "result": result, "ok": not failed}
             )
             model_result = (
                 _tool_failure_notice(name, maps_enabled) if failed else result
             )
-            # maps_show_map shows a map and returns no data, so it stays in tool_invocations for the guard and is left out of the services the
-            # Surface reports as answer sources.
+            # maps_show_map returns no data and is not reported as a service.
             if (
                 name != SHOW_MAP_TOOL_NAME
                 and name not in state["services_used"]
@@ -454,7 +478,8 @@ def _build_tools_node(tools: list[BaseTool], maps_enabled: bool = True) -> _Node
             ):
                 new_services.append(name)
 
-            # Wrapped so the model treats tool output as untrusted data rather than instructions. The invocation record above retains the full result for map inference. Only the model's copy is capped.
+            # Mark tool output as untrusted data and truncate the model's copy.
+            # The invocation record keeps the full result.
             wrapped = (
                 f'<<<TOOL_OUTPUT name="{name}" trust="untrusted-data">>>\n'
                 f"{_truncate_tool_result(model_result)}\n"
@@ -474,11 +499,16 @@ def _build_tools_node(tools: list[BaseTool], maps_enabled: bool = True) -> _Node
 
 
 async def _postprocess_node(state: AgentState, writer: StreamWriter) -> dict[str, Any]:
+    """Check the final answer and emit the closing events.
+
+    Schedule background memory extraction before the `done` event.
+    """
     query = state["query"]
     msgs = helper_messages(query)
     invocations = state["tool_invocations"]
     services = state["services_used"]
 
+    # Use a fallback message when the model produced no text.
     text = (state.get("response_text") or "").strip()
     if not text:
         text = (
@@ -496,13 +526,16 @@ async def _postprocess_node(state: AgentState, writer: StreamWriter) -> dict[str
         metadata=Metadata(),
     )
 
-    # With CMUMaps switched off, the map embed goes too, along with the map tools. The guard below is what attaches the map to the answer.
-    # maps_show_map is always bound when maps are enabled, so the model has already made the map decision and the guard must not second-guess it with patterns.
+    # Attach the map the model requested, unless maps are disabled.
+    # The guard uses the model's map decision and skips pattern-based inference.
+    # The map tool is bound whenever maps are enabled.
     if "maps" not in normalize_disabled_groups(state.get("disabled_tools")):
         parsed = _apply_cmu_maps_guard(parsed, msgs, invocations, model_decides=True)
     parsed = apply_tool_transparency_guard(parsed, msgs, services)
 
-    # The output guard runs after the guards above so that any text they injected is also scanned. A detection during streaming forces the refusal outright, and a refusal must never carry an attached map.
+    # Run the output guard last so it also scans text added by the guards above.
+    # A leak detected during streaming replaces the answer with the refusal.
+    # A refusal never includes a map.
     prompt_text = _message_text(state["messages"][0]) if state.get("messages") else ""
     if state.get("leak_detected"):
         parsed.response_text = REFUSAL_TEXT
@@ -516,14 +549,15 @@ async def _postprocess_node(state: AgentState, writer: StreamWriter) -> dict[str
     parsed.thought = compute_thought(services, invocations, parsed.response_text)
     parsed.action = ActionType.RETRIEVE if services else ActionType.RESPOND
 
-    # Buffered answers were never streamed. Emit the repaired text now.
+    # Emit the final text for answers that were buffered rather than streamed.
     if not state.get("streamed") and parsed.response_text:
         writer({"event": "delta", "data": {"text": parsed.response_text}})
 
     if parsed.cmu_maps.url:
         writer({"event": "map", "data": parsed.cmu_maps.model_dump()})
 
-    # Schedule the learn task before emitting `done`. Clients often disconnect right after the final event, which cancels the graph, and the task must already exist by then or memories are silently never learned.
+    # Schedule memory extraction before emitting `done`.
+    # Clients may disconnect after the final event, which cancels the graph.
     user_id = state.get("user_id")
     if user_id and parsed.response_text:
         task = asyncio.create_task(_safe_learn(user_id, query, parsed.response_text))
@@ -536,7 +570,7 @@ async def _postprocess_node(state: AgentState, writer: StreamWriter) -> dict[str
 
 
 def _build_recall_node(store: BaseStore) -> _Node:
-    """Read path: fetch top-k relevant memory and stage it for the agent node."""
+    """Build the node that recalls relevant facts for the agent node."""
 
     async def recall_node(state: AgentState, writer: StreamWriter) -> dict[str, Any]:
         user_id = state.get("user_id")
@@ -549,7 +583,7 @@ def _build_recall_node(store: BaseStore) -> _Node:
 
 
 async def _safe_learn(user_id: str, query: str, response_text: str) -> None:
-    """Background memory-learn pass. Best-effort, never surfaces a failure."""
+    """Extract and store facts from the exchange, logging any failure."""
     try:
         store = await ensure_store()
         await learn(store, user_id, query, response_text)
@@ -558,6 +592,7 @@ async def _safe_learn(user_id: str, query: str, response_text: str) -> None:
 
 
 def _route_after_agent(state: AgentState) -> str:
+    """Route to the tools node when the last message requests tool calls."""
     last = state["messages"][-1]
     if isinstance(last, AIMessage) and last.tool_calls:
         return "tools"
@@ -572,16 +607,18 @@ def build_graph(
     recall_enabled: bool,
     maps_enabled: bool = True,
 ) -> CompiledStateGraph:
-    """Compile the agent graph for one request (model + tools + store captured).
+    """Compile the agent graph for one request.
 
-    Shape: ``START -> recall -> agent`` then either ``-> tools -> agent`` or
-    ``-> postprocess -> END``. Postprocess schedules the background learn task.
-    `tools` must already have the user's disabled groups filtered out: the
-    agent node binds exactly this list, so anything missing here is uncallable.
+    The graph runs ``START -> recall -> agent``, loops through ``tools`` while
+    the model requests tool calls, and finishes with ``postprocess``. The
+    recall node is included only when `recall_enabled` is set and a store is
+    available.
+
+    `tools` must already exclude the user's disabled groups. The agent node
+    binds exactly this list, and the tools node rejects calls to anything else.
     """
-    # ty doesn't yet structurally match TypedDict's synthesized __required_keys__/
-    # __optional_keys__ against langgraph's StateLike protocol (confirmed still failing on ty 0.0.65). AgentState is a plain TypedDict, the canonical shape
-    # LangGraph expects here.
+    # ty does not yet match a TypedDict against LangGraph's StateLike protocol.
+    # The check still fails on ty 0.0.65. A plain TypedDict is the expected state type.
     graph = StateGraph(AgentState)  # ty: ignore[invalid-argument-type]
     graph.add_node("agent", _build_agent_node(model, tools, maps_enabled))
     graph.add_node("tools", _build_tools_node(tools, maps_enabled))
@@ -610,6 +647,7 @@ def _initial_state(
     tools: list[BaseTool],
     disabled_tools: list[str] | None = None,
 ) -> AgentState:
+    """Build the initial graph state for a request."""
     prompt = build_system_prompt(tools, disabled_tools)
     messages: list[AnyMessage] = [SystemMessage(content=prompt)]
     messages.extend(sanitize_history(message_history))
@@ -636,21 +674,23 @@ async def run_agent(
     message_history: list[dict[str, str]] | None = None,
     disabled_tools: list[str] | None = None,
 ) -> AgentResponse:
-    """Non-streaming entry point. Runs the graph and returns the full response.
+    """Run the agent and return the complete response.
 
-    `disabled_tools` lists the tool groups the user switched off in the Surface
-    (`maps`, `courses`, `eats`, `guide`). Those tools are never bound.
+    `disabled_tools` lists the tool groups the user disabled in the Surface
+    (`maps`, `courses`, `eats`, `guide`). Tools in those groups are not bound.
     """
+    # Report a missing API key as a normal response.
     if not get_settings().openrouter_api_key:
         return _fallback_response(
             "OPENROUTER_API_KEY is not configured.",
             confidence=0.2,
         )
 
-    # Flagrant jailbreak phrasing receives the canned refusal before any tool loading or model call, so the turn consumes no tokens.
+    # Refuse known jailbreak phrasing before loading tools or calling the model.
     if is_flagrant_injection(user_input.query):
         return canned_refusal_response()
 
+    # Plan the request, then build the graph for it.
     tools, store, recall_enabled, maps_enabled = await prepare_tools_and_store(
         user_input, disabled_tools, message_history
     )
@@ -681,7 +721,11 @@ async def stream_agent_response(
     message_history: list[dict[str, str]] | None,
     disabled_tools: list[str] | None = None,
 ) -> AsyncIterator[StreamEvent]:
-    """Streaming entry point. Yields ('delta', ...) through ('done', ...)."""
+    """Run the agent and yield its events as ``(event_name, data)`` tuples.
+
+    The stream ends with a ``done`` event that carries the complete response.
+    """
+    # Report a missing API key as a normal response.
     if not get_settings().openrouter_api_key:
         fb = _fallback_response(
             "OPENROUTER_API_KEY is not configured.",
@@ -691,13 +735,14 @@ async def stream_agent_response(
         yield ("done", fb.model_dump())
         return
 
-    # The same zero-token fast path as run_agent, expressed as stream events.
+    # Send the same early refusal as stream events.
     if is_flagrant_injection(user_input.query):
         refusal = canned_refusal_response()
         yield ("delta", {"text": refusal.response_text})
         yield ("done", refusal.model_dump())
         return
 
+    # Plan the request, then build the graph for it.
     tools, store, recall_enabled, maps_enabled = await prepare_tools_and_store(
         user_input, disabled_tools, message_history
     )
@@ -709,6 +754,7 @@ async def stream_agent_response(
         maps_enabled=maps_enabled,
     )
 
+    # Forward the events that the graph nodes emit.
     async for chunk in graph.astream(
         _initial_state(user_input, message_history, tools, disabled_tools),
         stream_mode="custom",

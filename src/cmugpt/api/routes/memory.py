@@ -1,4 +1,4 @@
-"""Endpoints behind the Surface's memory manager."""
+"""Memory endpoints used by the Surface's memory manager."""
 
 from http import HTTPStatus
 from typing import Annotated, Literal
@@ -20,7 +20,7 @@ router = APIRouter(prefix="/memory", dependencies=[Depends(require_shared_secret
 
 
 def _require_valid_user_id(user_id: str) -> None:
-    """Reject path-param user ids that are unsafe as a memory namespace key."""
+    """Raise HTTP 400 if `user_id` is not a valid memory namespace key."""
     if not is_valid_user_id(user_id):
         raise HTTPException(
             status_code=HTTPStatus.BAD_REQUEST,

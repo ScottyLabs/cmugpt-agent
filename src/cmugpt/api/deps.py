@@ -1,4 +1,4 @@
-"""Checks shared by more than one route."""
+"""Authentication and request checks shared by the routes."""
 
 import secrets
 from http import HTTPStatus
@@ -8,19 +8,27 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from cmugpt.settings import get_settings
 
-# Request bodies are rejected by header before parsing. Uvicorn imposes no default body limit, so oversized input is both a cost and an abuse vector.
+# Maximum request body size. Uvicorn sets no default limit.
 _MAX_BODY_BYTES = 256 * 1024
 
 
-# Shared-secret authentication for the agent and memory routers. Every request to them must carry a bearer token matching AGENT_SHARED_SECRET. Without a secret the routes fail closed, unless AGENT_ALLOW_UNAUTHENTICATED opts in for local development, so a deployment that forgets the secret is unusable rather than open to the internet. auto_error=False stops HTTPBearer from raising its own 403, so a missing header reaches require_shared_secret and gets the standard error envelope.
+# Bearer token authentication for the agent and memory routes.
+# With auto_error=False, require_shared_secret handles a missing header.
+# The response then uses the standard error format.
 _bearer_scheme = HTTPBearer(auto_error=False)
 
 
 def require_shared_secret(
     creds: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),  # noqa: B008 - Depends() as a default is FastAPI's convention
 ) -> None:
+    """Require a bearer token that matches AGENT_SHARED_SECRET.
+
+    If no secret is configured, reject requests with HTTP 503. The
+    AGENT_ALLOW_UNAUTHENTICATED opt-in permits them outside production.
+    """
     settings = get_settings()
     expected = settings.agent_shared_secret
+    # Without a configured secret, reject requests unless the local opt-in is set.
     if not expected:
         if settings.agent_allow_unauthenticated and not settings.is_production:
             return
@@ -28,10 +36,11 @@ def require_shared_secret(
             status_code=HTTPStatus.SERVICE_UNAVAILABLE,
             detail="Authentication is not configured.",
         )
+    # Require a bearer token that matches the secret.
     token_ok = (
         creds is not None
         and creds.scheme.lower() == "bearer"
-        # Compared in constant time. An ordinary `!=` stops at the first wrong character, and that timing difference can reveal the secret one prefix at a time.
+        # Compare in constant time to avoid leaking the secret through response timing.
         and secrets.compare_digest(
             creds.credentials.encode("utf-8"), expected.encode("utf-8")
         )
@@ -44,7 +53,10 @@ def require_shared_secret(
 
 
 def reject_oversized_body(request: Request) -> None:
-    """Reject oversized bodies by header before request.json() parses them."""
+    """Reject requests whose Content-Length exceeds the body size limit.
+
+    Call this before parsing the body.
+    """
     length = request.headers.get("content-length")
     if length is not None and length.isdigit() and int(length) > _MAX_BODY_BYTES:
         raise HTTPException(

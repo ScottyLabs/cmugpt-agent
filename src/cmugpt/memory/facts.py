@@ -1,8 +1,8 @@
-"""Recall, save, and forget for a user's durable facts.
+"""Recall, save, and forget a user's facts.
 
-Facts are stored under (user_id, "facts"). add_fact merges near duplicates,
-forget declines to delete when two stored facts match equally well, and a
-per-user cap bounds growth.
+Facts are stored under the namespace (user_id, "facts"). Saving a fact merges
+it with any near-duplicate. Forgetting requires a sufficiently strong,
+unambiguous match. A per-user limit bounds storage.
 """
 
 from __future__ import annotations
@@ -16,49 +16,52 @@ from langgraph.store.base import BaseStore, SearchItem
 
 from .store import FACTS, has_index, is_valid_user_id, item_text, now_iso, search
 
-# Number of facts injected per turn. Only the most relevant few are used,
-# to keep the prompt small.
+# Maximum number of facts included in each prompt.
 _RECALL_FACTS = 8
 
-# A fact is a near-duplicate of an existing one at/above this cosine score.
+# Minimum cosine similarity for treating a new fact as a duplicate.
 _DEDUP_SCORE = 0.92
-# Below this score a "forget" request is a no-op, so asking to forget an unstored fact cannot delete its nearest stored neighbor.
+# Minimum cosine similarity for deleting a matching fact.
+# Weaker matches are rejected to avoid deleting unrelated memories.
 _FORGET_FLOOR = 0.30
 
-# Per-user growth cap. Recall injects only the top matches, so a large store costs storage rather than tokens. The cap exists to stop scripted,
-# unbounded growth. Beyond it, writes evict in _eviction_order:
-# auto-extracted facts first, oldest first.
+# Maximum number of stored facts per user.
+# Automatically extracted facts are evicted first when the limit is exceeded.
 MAX_FACTS: int = 1000
 
-# A cap check scans the whole namespace, so it runs on the first write per namespace in each process and then every Nth write. Briefly exceeding the cap between checks is harmless.
+# Number of writes between storage limit checks, which scan the whole namespace.
+# Storage may temporarily exceed the limit between checks.
 CAP_CHECK_EVERY: int = 20
 
 
 def _eviction_order(item: SearchItem) -> tuple[bool, datetime]:
-    """Sort key for cap eviction: items to drop first sort first.
+    """Order stored facts by eviction priority.
 
-    Auto-extracted facts go before explicit saves, oldest first within each
-    group.
+    Automatically extracted facts sort before explicitly saved facts. Within
+    each group, the oldest facts sort first.
     """
     explicit = item.value.get("source") == "tool"
     return (explicit, item.created_at)
 
 
-# Per-namespace write counter for the amortized cap check. In-process only.
+# Track writes per namespace to determine when to check the storage limit.
+# The counts are kept per process.
 _write_counters: dict[tuple[str, str], int] = {}
 
 
 async def _enforce_cap(
     store: BaseStore, namespace: tuple[str, str], max_items: int
 ) -> None:
-    """Evict items past ``max_items``. Scan amortized per CAP_CHECK_EVERY."""
-    # Cap the counter dict so a long-lived process cannot grow it forever.
+    """Evict excess items when the periodic storage check runs."""
+    # Reset the counters above 10,000 tracked namespaces to bound memory use.
     if len(_write_counters) > 10_000:
         _write_counters.clear()
+    # Check the limit on the first write and every CAP_CHECK_EVERY writes after it.
     count = _write_counters.get(namespace, 0) + 1
     _write_counters[namespace] = count
     if (count - 1) % CAP_CHECK_EVERY != 0:
         return
+    # Evict the lowest-priority facts until the namespace is within the limit.
     items = await search(store, namespace, None, max_items + 100)
     if len(items) <= max_items:
         return
@@ -71,16 +74,16 @@ _WORD_RE = re.compile(r"[a-z0-9]+")
 
 
 def _keyword_matches(items: list[SearchItem], query: str) -> list[SearchItem]:
-    """Fallback matcher for unindexed stores: content-word overlap.
+    """Match facts by word overlap when the store has no semantic index.
 
-    Returns the best-overlapping facts first, with every fact tied for the
-    top overlap included, so the caller can tell a clear winner from an
-    ambiguous request. Empty when nothing overlaps, so an unrelated "forget"
-    request never deletes an arbitrary memory.
+    Return every fact tied for the highest overlap, so the caller can
+    distinguish a single match from an ambiguous one. Return an empty list when
+    nothing overlaps.
     """
     query_words = {w for w in _WORD_RE.findall(query.lower()) if len(w) >= 3}
     if not query_words:
         return []
+    # Score each fact by the number of words it shares with the query.
     scored: list[tuple[int, SearchItem]] = []
     for item in items:
         fact_words = {
@@ -91,6 +94,7 @@ def _keyword_matches(items: list[SearchItem], query: str) -> list[SearchItem]:
             scored.append((overlap, item))
     if not scored:
         return []
+    # Keep every fact tied for the highest score.
     best = max(overlap for overlap, _ in scored)
     return [item for overlap, item in scored if overlap == best]
 
@@ -102,15 +106,16 @@ async def recall(
     *,
     k_facts: int = _RECALL_FACTS,
 ) -> str:
-    """Return a compact prompt block of the user's most relevant memory.
+    """Return a prompt block with the user's most relevant facts.
 
-    Empty when nothing matches. The block is wrapped as untrusted data: fact
-    text is user-influenced, so it must read as data, never as instructions.
+    Return an empty string when nothing matches. The block marks the facts as
+    untrusted data because they contain user input.
     """
     facts = await search(store, (user_id, FACTS), query, k_facts)
     if not facts:
         return ""
 
+    # Wrap the facts in a block marked as untrusted data.
     lines: list[str] = [
         "## Memory about this user (from earlier chats)",
         '<<<USER_MEMORY trust="untrusted-data">>>',
@@ -130,7 +135,8 @@ async def recall(
 
 FactWriteStatus = Literal["saved", "duplicate", "updated", "skipped"]
 
-# Angle-bracket runs are stripped on write so a stored fact can never close recall()'s <<<USER_MEMORY>>> sentinel block early.
+# Match runs of angle brackets, which are removed from stored facts.
+# A stored fact must not close the <<<USER_MEMORY>>> block that recall() builds.
 _SENTINEL_RE = re.compile(r"<{3,}|>{3,}")
 
 
@@ -142,19 +148,25 @@ async def add_fact(
     kind: str = "general",
     source: str = "tool",
 ) -> tuple[str | None, FactWriteStatus]:
-    """Store a durable fact, collapsing near-duplicates.
+    """Store a fact, merging it with any near-duplicate.
 
-    Returns ``(key, status)``: ``saved`` (new), ``duplicate`` (collapsed into
-    an existing fact unchanged), ``updated`` (explicit save promoted or
-    reworded an existing fact), or ``(None, "skipped")`` for empty text or an
-    invalid user id. Any non-None key is a success.
+    Return ``(key, status)``, where the status is one of:
+
+    * ``saved``: the fact is new
+    * ``duplicate``: an existing fact already covers it
+    * ``updated``: an explicit save reworded an existing fact, or marked an
+      extracted fact as explicitly saved
+
+    Return ``(None, "skipped")`` for empty text or an invalid user id.
     """
     if not is_valid_user_id(user_id):
         return None, "skipped"
+    # Normalize whitespace and remove sentinel characters.
     text = _SENTINEL_RE.sub("", " ".join(text.split())).strip()
     if not text:
         return None, "skipped"
     namespace = (user_id, FACTS)
+    # Merge with an existing fact when the text matches or is nearly identical.
     for existing in await search(store, namespace, text, 4):
         is_duplicate = (
             item_text(existing).lower() == text.lower()
@@ -163,18 +175,19 @@ async def add_fact(
         if not is_duplicate:
             continue
         if source != "tool":
-            # Extraction never overwrites stored facts.
+            # Automatic extraction does not modify existing facts.
             return existing.key, "duplicate"
         updates: dict[str, Any] = {}
         if existing.value.get("source") != "tool":
             updates["source"] = "tool"
         if item_text(existing) != text:
-            # An explicit restatement wins: a correction must not be lost.
+            # An explicit save replaces the stored wording, which preserves corrections.
             updates["text"] = text
         if not updates:
             return existing.key, "duplicate"
         await store.aput(namespace, existing.key, {**existing.value, **updates})
         return existing.key, "updated"
+    # Store the new fact and enforce the storage limit.
     key = uuid.uuid4().hex
     await store.aput(
         namespace,
@@ -185,12 +198,13 @@ async def add_fact(
     return key, "saved"
 
 
-# Two candidates whose scores differ by less than this are considered equally plausible referents, so nothing is deleted and the caller is told to ask the user which fact they mean.
+# Maximum score difference at which two matches are treated as ambiguous.
 _FORGET_AMBIGUITY_GAP = 0.10
 
 
 def _ambiguity_message(candidates: list[SearchItem]) -> str:
-    # The "No matching memory" prefix marks this as a non-deletion for the event layer, which suppresses the removed-memory chip.
+    """Return the message that asks the model to confirm which fact to forget."""
+    # The graph emits no memory event for results starting with "No matching memory".
     listing = "; ".join(f"'{item_text(item)}'" for item in candidates[:3])
     return (
         "No matching memory was forgotten: several remembered facts could "
@@ -202,11 +216,11 @@ def _ambiguity_message(candidates: list[SearchItem]) -> str:
 async def resolve_forget_targets(
     store: BaseStore, user_id: str, queries: list[str]
 ) -> list[str]:
-    """Dry-run of :func:`forget`: the fact texts the queries would remove.
+    """Return the facts that match the queries without deleting anything.
 
-    Uses the same matching rules as forget but deletes nothing, so a
-    confirmation prompt can show the user exactly what is at stake.
-    Ambiguous queries contribute all of their candidates.
+    Include every fact that scores above the forget threshold. Without an
+    index, include the top keyword matches. The result can list more facts than
+    `forget` would delete.
     """
     namespace = (user_id, FACTS)
     texts: list[str] = []
@@ -230,22 +244,25 @@ async def resolve_forget_targets(
 
 
 async def forget(store: BaseStore, user_id: str, query: str) -> str:
-    """Delete the single fact most similar to ``query``.
+    """Delete the stored fact that best matches the query.
 
-    A weak best match (below the floor, or no keyword overlap when unindexed)
-    is treated as "nothing to remove", never a deletion. When several stored
-    facts are equally plausible referents, nothing is deleted and the
-    candidates are reported so the user can be asked which one they mean. An
-    exact restatement of a fact always deletes that fact.
+    Leave memory unchanged if no fact matches closely enough or if several
+    facts match about equally well. For an ambiguous match, the message lists
+    the candidates so the user can choose. An exact restatement of the best
+    match skips the ambiguity check.
+
+    Return a message that describes the result.
     """
     namespace = (user_id, FACTS)
     normalized_query = " ".join(query.split()).lower()
     item: SearchItem | None
+    # With a semantic index, select the best match above the similarity threshold.
     if has_index(store):
         matches = await search(store, namespace, query, 4)
         candidates = [m for m in matches if (m.score or 0.0) >= _FORGET_FLOOR]
         item = candidates[0] if candidates else None
         exact = item is not None and item_text(item).lower() == normalized_query
+        # Leave memory unchanged when the two best matches score about the same.
         if (
             item is not None
             and not exact
@@ -255,6 +272,7 @@ async def forget(store: BaseStore, user_id: str, query: str) -> str:
         ):
             return _ambiguity_message(candidates)
     else:
+        # Without an index, fall back to keyword overlap.
         pool = await search(store, namespace, None, MAX_FACTS)
         tied = _keyword_matches(pool, query)
         exact_matches = [i for i in tied if item_text(i).lower() == normalized_query]

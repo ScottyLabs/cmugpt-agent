@@ -1,20 +1,19 @@
-"""System prompt construction for the Bark agent.
+"""Build the system prompt for the Bark Agent.
 
-The model produces plain GitHub-flavored Markdown with no JSON envelope and
-proposes the campus map through the maps_show_map tool. Graph nodes compute
-cmu_maps, services_used, and thought deterministically, so the prompt never
-requests structured output from the model.
+The model writes plain GitHub-flavored Markdown and requests a campus map
+through the maps_show_map tool. Graph nodes compute cmu_maps, services_used,
+and thought, so the prompt does not ask the model for structured output.
 
-The prompt is kept compact because it is billed on every model pass. The
-tool catalog lists names only, since bind_tools already transmits each
-tool's full description and schema.
+The prompt is sent on every model pass, so it is kept short. The tool catalog
+lists names only, because bind_tools already sends each tool's description and
+schema.
 """
 
 from collections.abc import Iterable
 
 from langchain_core.tools import BaseTool
 
-# Interpolated below so that the output guard's echo allowlist cannot drift from what the prompt actually instructs the model to say.
+# The output guard allows the model to repeat these phrases.
 from .guards import (
     CRISIS_RESOURCES_LINE,
     GENERAL_INFO_QUALIFIER,
@@ -25,28 +24,31 @@ from .maps.buildings import CURATED_NICKNAMES, LOCATION_ID_TO_LABEL
 from .mcp_tools import disabled_group_labels, normalize_disabled_groups, tool_group
 from .memory import is_internal_memory_tool
 
-# Substrings identifying a tool as capable of returning a route between two points rather than locating a single building. Matched against tool names so the prompt, and the tool failure notice in graph.py, adapt to whatever the MCP server exposes.
+# Substrings that identify a routing tool by name.
+# Matching by name works with whatever routing tools the MCP server publishes.
 _ROUTING_TOOL_HINTS = ("path", "route", "direction", "distance", "navigat")
 
 
 def is_routing_tool(name: str) -> bool:
+    """Return whether the tool name indicates a routing tool."""
     lowered = name.lower()
     return any(hint in lowered for hint in _ROUTING_TOOL_HINTS)
 
 
 def _has_routing_tool(tools: list[BaseTool] | None) -> bool:
+    """Return whether any bound tool is a routing tool."""
     return any(is_routing_tool(tool.name or "") for tool in (tools or []))
 
 
 def _has_memory_tools(tools: list[BaseTool] | None) -> bool:
+    """Return whether the internal memory tools are bound."""
     return any(is_internal_memory_tool(tool) for tool in (tools or []))
 
 
 def _memory_section(has_memory_tools: bool) -> str:
-    """Memory guidance, present only when the memory tools are bound.
+    """Return the memory instructions, or an empty string without the memory tools.
 
-    Defines what belongs in long-term memory. Without it the model either
-    never saves or hoards trivia.
+    The section tells the model what to save and how to handle forget requests.
     """
     if not has_memory_tools:
         return ""
@@ -80,12 +82,10 @@ def _memory_section(has_memory_tools: bool) -> str:
 
 
 def _directions_section(has_routing_tool: bool, maps_enabled: bool) -> str:
-    """Directions guidance conditioned on routing-tool availability.
+    """Return the directions instructions for the available tools.
 
-    Without a routing tool the model cannot compute a route and must neither
-    invent steps nor claim a failed lookup, since the attached map already
-    shows the route. With CMUMaps disabled there is no map, and none may be
-    promised.
+    The section has three versions: maps disabled, a routing tool bound, and a
+    map available without route data.
     """
     if not maps_enabled:
         return (
@@ -123,12 +123,10 @@ def _directions_section(has_routing_tool: bool, maps_enabled: bool) -> str:
 
 
 def _campus_map_section(maps_enabled: bool) -> str:
-    """Rules for the model's map decision, plus the building catalog.
+    """Return the map instructions and the building catalog.
 
-    The model decides when a map belongs on the answer, and which buildings
-    it shows, by calling maps_show_map. The catalog lets it translate what
-    the user said into a real code. Both the tool schema and the postprocess
-    guard reject codes outside the list.
+    The catalog lets the model translate a place name into a building code. The
+    tool schema and the map guard both reject codes outside the catalog.
     """
     if not maps_enabled:
         return ""
@@ -167,10 +165,9 @@ def _campus_map_section(maps_enabled: bool) -> str:
 
 
 def _disabled_tools_section(disabled_tools: Iterable[str] | None) -> str:
-    """Name the disabled tool groups, if any.
+    """Return a section that names the disabled tool groups, if any.
 
-    The tools are already unbound. This section exists so the model can say
-    why a lookup is unavailable instead of guessing at the data.
+    The section lets the model explain why a lookup is unavailable.
     """
     labels = disabled_group_labels(disabled_tools)
     if not labels:
@@ -190,7 +187,11 @@ def _variable_sections(
     tools: list[BaseTool] | None,
     disabled_tools: Iterable[str] | None,
 ) -> str:
-    """Per-request prompt sections: catalog, directions, memory, map, disabled."""
+    """Build the prompt sections that depend on the request.
+
+    These are the tool catalog, directions, memory, map, and disabled tools
+    sections.
+    """
     tool_catalog = "No external tools are available right now."
     if tools:
         names = ", ".join(f"`{tool.name}`" for tool in tools)
@@ -200,14 +201,15 @@ def _variable_sections(
     has_maps_tools = any(
         tool_group(tool.name or "") == "maps" for tool in (tools or [])
     )
-    # If no maps tools are bound and the user did not disable them, the query is not map-related and routing guidance would be wasted. The disabled-group warning always stays when the user disabled the group.
+    # Omit the directions section when maps are enabled but no maps tool is bound.
+    # Keep it when maps are disabled so the model can say that maps are unavailable.
     if maps_enabled and not has_maps_tools:
         directions_section = ""
     else:
         directions_section = _directions_section(_has_routing_tool(tools), maps_enabled)
     disabled_section = _disabled_tools_section(disabled_tools)
     memory_section = _memory_section(_has_memory_tools(tools))
-    # The campus-map rules carry the full building catalog, so they are only worth their tokens when the show-map tool is actually bound this turn.
+    # Include the map section and its building catalog only when a maps tool is bound.
     campus_map_section = _campus_map_section(maps_enabled) if has_maps_tools else ""
 
     return (
@@ -231,11 +233,11 @@ def build_system_prompt(
     tools: list[BaseTool] | None,
     disabled_tools: Iterable[str] | None = None,
 ) -> str:
-    """Compose the system prompt, injecting any discovered MCP tools.
+    """Build the system prompt for the given tools.
 
-    `tools` is expected to be already filtered (see `mcp_tools.filter_tools`).
-    `disabled_tools` records what was filtered out and is used only for the
-    explanatory section above.
+    `tools` must already exclude disabled groups (see
+    `mcp_tools.filter_tools`). `disabled_tools` is used only to tell the model
+    which groups are disabled.
     """
     return _CORE_RULES_A + _variable_sections(tools, disabled_tools) + _CORE_RULES_B
 

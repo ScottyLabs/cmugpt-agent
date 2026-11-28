@@ -1,14 +1,14 @@
 """Per-user memory that persists across chats.
 
-Facts are stored under the namespace (user_id, "facts"). Raw chat turns are
-never stored, and turns without a user_id run with memory disabled. Semantic
-search requires OPENAI_API_KEY, since OpenRouter has no embeddings API.
-Without it, recall falls back to recency order.
+Facts are stored under the namespace (user_id, "facts"). Raw chat messages are
+not stored, and requests without a user_id run without memory. Semantic search
+requires OPENAI_API_KEY because OpenRouter has no embeddings API. Without it,
+recall returns the most recent facts.
 
 Submodules: store (the process-wide LangGraph store), facts (recall, save,
-forget), tools (the remember and forget tools exposed to the model),
-extraction (background fact extraction), and manage (list, delete, clear).
-The public API is re-exported from this package.
+forget), tools (the remember and forget tools), extraction (background fact
+extraction), and manage (list, delete, clear). This package re-exports the
+public API.
 """
 
 from .extraction import learn

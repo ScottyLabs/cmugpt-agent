@@ -1,14 +1,13 @@
-"""MCP tool loading via langchain-mcp-adapters.
+"""Discover and select MCP tools.
 
-Each `BaseTool` from `MultiServerMCPClient.get_tools()` opens its own
-streamable-HTTP session on invocation, so no session outlives a graph run.
-The graph wraps tool results itself (see `graph.py`) because tool
-output is untrusted data.
+Tools are loaded through langchain-mcp-adapters. Each tool opens its own
+streamable HTTP session when invoked, so no session outlives a graph run. Tool
+results are untrusted data, and `graph.py` marks them as untrusted before the
+model sees them.
 
-Tools are grouped by service. The Surface disables groups per user
-(`filter_tools`) and the agent narrows each request to the groups the query
-requires (`select_tools_for_query`), since every bound schema costs input
-tokens on every model pass.
+Tools are grouped by service. `filter_tools` removes the groups a user has
+disabled in the Surface. `select_tools_for_query` keeps the groups relevant to
+the query, which limits the tool schemas sent on each model pass.
 """
 
 import asyncio
@@ -27,7 +26,9 @@ logger = logging.getLogger(__name__)
 
 _SERVER_NAME = "cmu"
 
-# Every tool the MCP server publishes is named `<group>_<action>` (for example `maps_get_path`, `eats_get_location_hours`), so a group is disabled by dropping each tool carrying its prefix.
+# Display labels for the tool groups.
+# MCP tools are named `<group>_<action>`, such as `maps_get_path`.
+# A tool's group is its name prefix.
 TOOL_GROUP_LABELS: dict[str, str] = {
     "maps": "CMUMaps",
     "courses": "CMUCourses",
@@ -35,7 +36,7 @@ TOOL_GROUP_LABELS: dict[str, str] = {
     "guide": "CMU Guide",
 }
 
-# Query signals per tool group. When nothing matches, every group remains bound, so a missed keyword cannot deprive the model of a needed tool.
+# Keywords that indicate which tool groups a query needs.
 _GROUP_HINT_RES: dict[str, re.Pattern[str]] = {
     "eats": re.compile(
         r"\b("
@@ -72,12 +73,14 @@ _GROUP_HINT_RES: dict[str, re.Pattern[str]] = {
     ),
 }
 
-# Keep the Args block, since parameter conventions live only there. The trailing Returns prose and the markdown boilerplate give the model nothing it needs.
+# Match the Returns paragraph and Markdown boilerplate in tool descriptions.
+# The Args block is kept because it documents the parameters.
 _RETURNS_PARAGRAPH_RE = re.compile(r"\n\s*Returns[^\n]*(?:\n(?!\s*Args:)[^\n]*)*")
 _MARKDOWN_BOILERPLATE_RE = re.compile(r"\s*formatted as clean markdown", re.IGNORECASE)
 
 
 def _condense_tool_description(description: str | None) -> str:
+    """Shorten an MCP tool description to reduce prompt size."""
     if not description:
         return ""
     condensed = _RETURNS_PARAGRAPH_RE.sub("", description)
@@ -90,16 +93,16 @@ def select_tools_for_query(
     query: str,
     history_texts: Iterable[str] | None = None,
 ) -> list[BaseTool]:
-    """Narrow the bound toolset to the groups the query plausibly requires.
+    """Return the tools in the groups relevant to the query.
 
-    A query with no group signal falls back to earlier user turns, so
-    follow-ups retain the groups the conversation was already using. A query
-    that is campus-related but carries no group signal retains every tool.
-    Only when no text anywhere resembles campus data does the fallback
-    contract to the guide group, the general category for student-life
-    questions, so a greeting does not pay for all 23 schemas. Ungrouped tools
-    are always retained.
+    Match tool groups against the query. If none match, use earlier user
+    messages so that follow-up questions keep the groups the conversation was
+    using.
+
+    When no group matches, keep every tool if the text mentions campus data and
+    only the guide group otherwise. Tools without a group are always kept.
     """
+    # Match groups against the query, then against earlier user messages.
     matched = {
         group for group, hint in _GROUP_HINT_RES.items() if hint.search(query or "")
     }
@@ -111,6 +114,8 @@ def select_tools_for_query(
                 if isinstance(text, str) and hint.search(text)
             )
     if not matched:
+        # Without a group match, keep every tool for campus-related text.
+        # Otherwise, keep only the guide group.
         texts = [query or "", *[t for t in history_texts or [] if isinstance(t, str)]]
         if any(CMU_DATA_RE.search(text) for text in texts):
             return list(tools)
@@ -131,11 +136,10 @@ def tool_group(tool_name: str) -> str | None:
 
 
 def normalize_disabled_groups(disabled: Iterable[str] | None) -> set[str]:
-    """Coerce caller-supplied group ids into known group keys.
+    """Convert client-supplied group names to known group keys.
 
-    Accepts both the ids the Surface sends (`maps`) and the labels it
-    displays (`CMUMaps`), and ignores anything unrecognized, so a malformed
-    or renamed entry cannot silently re-enable a group the user disabled.
+    Accept the ids the Surface sends (`maps`) and the labels it displays
+    (`CMUMaps`). Ignore unrecognized entries.
     """
     if not disabled:
         return set()
@@ -150,7 +154,7 @@ def normalize_disabled_groups(disabled: Iterable[str] | None) -> set[str]:
 
 
 def disabled_group_labels(disabled: Iterable[str] | None) -> list[str]:
-    """Display labels for the disabled groups, in a stable order."""
+    """Return the display labels of the disabled groups in a stable order."""
     groups = normalize_disabled_groups(disabled)
     return [label for group, label in TOOL_GROUP_LABELS.items() if group in groups]
 
@@ -159,13 +163,11 @@ def filter_tools(
     tools: list[BaseTool],
     disabled: Iterable[str] | None,
 ) -> list[BaseTool]:
-    """Drop every tool belonging to a disabled group.
+    """Remove the tools that belong to disabled groups.
 
-    The model is never informed that the dropped tools exist. They are
-    omitted from both the prompt catalog and `bind_tools`, leaving no schema
-    through which to call them. The tools node is constructed from the same
-    filtered list, so a call injected via conversation history resolves to
-    "not available".
+    The removed tools are left out of the prompt catalog and are not bound to
+    the model. The tools node is built from the same filtered list, so a call
+    to a removed tool returns "not available".
     """
     groups = normalize_disabled_groups(disabled)
     if not groups:
@@ -173,7 +175,9 @@ def filter_tools(
     return [tool for tool in tools if tool_group(tool.name or "") not in groups]
 
 
-# Tool discovery is a network round trip to the MCP server, so the result is cached. The returned tools are self-contained (each invocation opens its own session), which is what makes reuse safe. Failures are cached briefly too, so an unreachable server is not polled on every request and service still recovers quickly.
+# Cache discovered tools to avoid repeated discovery requests.
+# Each invocation opens a separate session.
+# Cache failures briefly to avoid querying an unreachable server on every request.
 _CACHE_TTL_SECONDS = 60.0
 _FAILURE_TTL_SECONDS = 15.0
 
@@ -183,11 +187,13 @@ _cache_lock = asyncio.Lock()
 
 
 def _server_url() -> str:
-    # Read at call time so that dotenv ordering and runtime environment changes are respected.
+    """Return the configured MCP server URL."""
+    # Read the setting on each call so environment changes take effect.
     return get_settings().mcp_server_url
 
 
 def _build_client(url: str) -> MultiServerMCPClient:
+    """Create an MCP client for the server at `url`."""
     return MultiServerMCPClient(
         {
             _SERVER_NAME: {
@@ -199,33 +205,35 @@ def _build_client(url: str) -> MultiServerMCPClient:
 
 
 async def load_mcp_tools() -> list[BaseTool]:
-    """Discover tools from the configured MCP server, cached with a short TTL.
+    """Return the tools published by the configured MCP server.
 
-    Returns an empty list when no server is configured or the server is
-    unreachable, so the agent degrades gracefully to tool-free answering.
+    Cache discovery results for a short time. Return an empty list if no server
+    is configured or discovery fails. The agent continues without MCP tools in
+    that case.
     """
     global _cache
     url = _server_url()
     if not url:
         return []
 
+    # Return cached tools while the cache entry is valid.
     cached = _cache
     if cached and cached[0] == url and cached[1] > time.monotonic():
         return cached[2]
 
     async with _cache_lock:
-        # Re-check under the lock: another request may have refreshed it.
+        # Check again inside the lock in case another request refreshed the cache.
         cached = _cache
         if cached and cached[0] == url and cached[1] > time.monotonic():
             return cached[2]
         try:
             tools = await _build_client(url).get_tools()
-            # Condensing here propagates to both the prompt catalog and the bound schemas, and the cache stores the condensed tools.
+            # Shorten descriptions once, before the tools are cached and bound.
             for tool in tools:
                 tool.description = _condense_tool_description(tool.description)
             ttl = _CACHE_TTL_SECONDS
         except Exception:
-            # MCP unavailable: the turn continues without tools.
+            # Continue without tools when the MCP server is unavailable.
             logger.warning("MCP tool discovery failed for %s", url, exc_info=True)
             tools = []
             ttl = _FAILURE_TTL_SECONDS

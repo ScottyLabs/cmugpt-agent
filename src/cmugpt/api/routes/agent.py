@@ -29,7 +29,9 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/agent", dependencies=[Depends(require_shared_secret)])
 
-# Upper bounds on request input. Query and history text is sent to the model, where longer input costs more tokens, and user_id becomes each user's storage namespace, so none of these values may arrive unbounded.
+# Limits on request input.
+# Query and history text is sent to the model.
+# user_id is used as a storage namespace.
 _MAX_QUERY_CHARS = 8_000
 _MAX_USER_ID_CHARS = 128
 _MAX_HISTORY_MESSAGES = 40
@@ -38,8 +40,11 @@ _MAX_HISTORY_MESSAGE_CHARS = 8_000
 
 
 def _normalize_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
-    """Normalize incoming payloads into the shape expected by UserInput."""
-    # Support wrappers like {"data": {...}} while keeping a strict final schema.
+    """Validate the request payload and return the fields for `UserInput`.
+
+    Raise ValueError if a field is missing or invalid.
+    """
+    # Accept both wrapped ({"data": {...}}) and unwrapped payloads.
     candidate: Any = payload.get("data", payload)
     if not isinstance(candidate, Mapping):
         raise ValueError("Payload must be a JSON object.")
@@ -57,7 +62,9 @@ def _normalize_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
     user_id = candidate.get("user_id")
     if user_id is not None and not isinstance(user_id, str):
         raise ValueError("'user_id' must be a string if provided.")
-    # user_id becomes the key that separates one user's stored memory from another's, and the database matches it as a pattern rather than literally. Characters with special meaning there must be excluded, so is_valid_user_id enforces a strict allowlist.
+    # user_id is the memory namespace key.
+    # The store matches it as a SQL LIKE pattern.
+    # is_valid_user_id accepts only characters that are safe in that pattern.
     if user_id is not None and not is_valid_user_id(user_id):
         raise ValueError(
             "'user_id' must match [A-Za-z0-9@:+=~-] and be at most "
@@ -73,10 +80,10 @@ def _normalize_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _parse_disabled_tools_value(raw: Any) -> list[str]:
-    """Tool groups the Surface reports the user disabled.
+    """Return the tool groups the user disabled, as sent by the Surface.
 
-    Unknown group ids pass through here and the agent drops them, so a
-    Surface that gains a new toggle before the agent knows it keeps working.
+    Unknown group ids are accepted here and ignored later, so the Surface can
+    add a toggle before the agent supports it.
     """
     if raw is None:
         return []
@@ -104,7 +111,7 @@ def _parse_request(
             detail="Request body must be a JSON object.",
         )
 
-    # Optional fields may appear inside the {"data": {...}} wrapper or at the top level beside it. Callers use both shapes.
+    # Read optional fields from wrapped and unwrapped request payloads.
     wrapper: Any = payload.get("data", payload)
     if not isinstance(wrapper, Mapping):
         wrapper = payload
@@ -122,6 +129,7 @@ def _parse_request(
             detail=str(exc),
         ) from exc
 
+    # Check the requested model against the allowlist.
     raw_model = _optional("model")
     model = raw_model if isinstance(raw_model, str) else None
     if model is not None and model not in get_settings().allowed_model_list:
@@ -130,6 +138,7 @@ def _parse_request(
             detail="'model' is not an allowed model.",
         )
 
+    # Validate the message history.
     message_history = _optional("message_history")
     if message_history is not None and not isinstance(message_history, list):
         raise HTTPException(
@@ -142,8 +151,8 @@ def _parse_request(
             detail=f"'message_history' must have at most {_MAX_HISTORY_ITEMS} items.",
         )
     if isinstance(message_history, list):
-        # Accept user/assistant/system at the boundary. The agent strips `system` defensively. Surface clients keep `system` rows in their
-        # DB schema, so rejecting them here would break production.
+        # Accept `system` messages because the Surface stores them in its history.
+        # They are dropped by sanitize_history before the model call.
         valid_history = all(
             isinstance(item, Mapping)
             and item.get("role") in ("user", "assistant", "system")
@@ -159,7 +168,8 @@ def _parse_request(
                     "'content' field."
                 ),
             )
-        # History is sent to the model as-is, so both the number of turns and the size of each message are capped to keep one request from carrying an unbounded token cost. Oversized history is trimmed, the way a context window truncates, so the request still succeeds.
+        # Trim older history entries and cap the length of each message.
+        # Oversized history is truncated rather than rejected.
         message_history = [
             {
                 "role": str(item["role"]),
@@ -177,11 +187,10 @@ def _parse_request(
 
 
 def _enforce_daily_token_limit(user_input: UserInput) -> None:
-    """Reject with 429 once the user's daily budget is exhausted.
+    """Raise HTTP 429 if the user has exhausted the daily token budget.
 
-    Checked before any model call, because the streaming endpoint has
-    already returned 200 by the time its generator runs and therefore
-    cannot signal this condition itself.
+    Call this before starting a streaming response. The HTTP status cannot
+    change once the response headers have been sent.
     """
     try:
         ensure_within_daily_limit(user_input.user_id)
@@ -194,6 +203,7 @@ def _enforce_daily_token_limit(user_input: UserInput) -> None:
 
 @router.post("/respond")
 async def agent_respond(request: Request) -> JSONResponse:
+    """Return the complete answer as a JSON object."""
     reject_oversized_body(request)
     try:
         payload = await request.json()
@@ -203,9 +213,11 @@ async def agent_respond(request: Request) -> JSONResponse:
             detail="Request body must be valid JSON object.",
         ) from exc
 
+    # Validate the request and check the token budget.
     user_input, model, message_history, disabled_tools = _parse_request(payload)
     _enforce_daily_token_limit(user_input)
 
+    # Screen the user's message before running the agent.
     verdict = await moderate_text(user_input.query)
     if verdict.action != ALLOW:
         logger.warning(
@@ -226,14 +238,14 @@ async def agent_respond(request: Request) -> JSONResponse:
             disabled_tools=disabled_tools,
         )
     except Exception as exc:
-        # Log the real error server-side. Exception text can leak internal
-        # URLs/config, so clients get a generic message.
+        # Return a generic error to avoid exposing internal configuration.
         logger.exception("agent execution failed")
         raise HTTPException(
             status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
             detail="Agent execution failed.",
         ) from exc
 
+    # Screen the finished answer before returning it.
     out_verdict = await moderate_text(agent_response.response_text)
     if out_verdict.action != ALLOW:
         logger.warning(
@@ -253,8 +265,8 @@ async def agent_respond(request: Request) -> JSONResponse:
 async def agent_title(request: Request) -> JSONResponse:
     """Generate a short chat title from the chat's first user message.
 
-    Returns ``{"title": null}`` when generation fails, so the caller keeps
-    its placeholder title and never sees an error.
+    Returns ``{"title": null}`` if generation fails, so the caller can keep its
+    placeholder title.
     """
     try:
         payload = await request.json()
@@ -276,12 +288,13 @@ async def agent_title(request: Request) -> JSONResponse:
 
 
 def _sse(event: str, data: dict[str, Any]) -> str:
+    """Format one Server-Sent Event."""
     return f"event: {event}\ndata: {json.dumps(data)}\n\n"
 
 
 @router.post("/respond/stream")
 async def agent_respond_stream(request: Request) -> StreamingResponse:
-    """Server-Sent Events endpoint.
+    """Stream the answer as Server-Sent Events.
 
     Emits:
         event: status data: {"text": "<short progress label>"}
@@ -300,11 +313,13 @@ async def agent_respond_stream(request: Request) -> StreamingResponse:
             detail="Request body must be valid JSON object.",
         ) from exc
 
+    # Validate the request and check the token budget before streaming begins.
     user_input, model, message_history, disabled_tools = _parse_request(payload)
     _enforce_daily_token_limit(user_input)
 
     async def event_stream() -> AsyncIterator[bytes]:
         try:
+            # Screen the user's message before running the agent.
             verdict = await moderate_text(user_input.query)
             if verdict.action != ALLOW:
                 logger.warning(
@@ -317,8 +332,8 @@ async def agent_respond_stream(request: Request) -> StreamingResponse:
                 yield _sse("done", blocked.model_dump()).encode("utf-8")
                 return
 
-            # The done payload is held back until the finished reply passes an output check: deltas have already streamed, but done is what the
-            # Surface persists and re-renders, so redacting it retroactively scrubs the reply everywhere that outlives the stream.
+            # Forward agent events as they arrive, holding back the `done` event.
+            # The Surface stores the `done` payload, so it is moderated first.
             final_payload: dict[str, Any] | None = None
             async for event_name, data in stream_agent_response(
                 user_input=user_input,
@@ -331,6 +346,7 @@ async def agent_respond_stream(request: Request) -> StreamingResponse:
                     continue
                 yield _sse(event_name, data).encode("utf-8")
 
+            # Moderate the complete answer before emitting the `done` event.
             if final_payload is not None:
                 out_verdict = await moderate_text(
                     str(final_payload.get("response_text", ""))
@@ -346,8 +362,7 @@ async def agent_respond_stream(request: Request) -> StreamingResponse:
                     ).model_dump()
                 yield _sse("done", final_payload).encode("utf-8")
         except Exception:
-            # Same policy as the non-streaming endpoint: log the real error,
-            # send the client a generic one.
+            # Log the error and send the client a generic message.
             logger.exception("agent stream failed")
             err = "Agent execution failed."
             yield _sse("error", {"error": err, "detail": err}).encode("utf-8")
@@ -358,7 +373,7 @@ async def agent_respond_stream(request: Request) -> StreamingResponse:
         headers={
             "Cache-Control": "no-cache",
             "Connection": "keep-alive",
-            # Tell nginx-style proxies to pass events through unbuffered.
+            # Disable proxy buffering for SSE responses.
             "X-Accel-Buffering": "no",
         },
     )

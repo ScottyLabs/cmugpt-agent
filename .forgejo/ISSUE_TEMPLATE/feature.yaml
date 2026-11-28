@@ -1,0 +1,23 @@
+name: Feature request
+about: Suggest a new feature or an improvement to an existing one.
+labels:
+  - type/feature
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Focus on the problem and the desired outcome. Implementation details can be discussed when the issue is picked up.
+  - type: textarea
+    id: current
+    attributes:
+      label: Current behavior
+      description: Describe what happens today and why it is a problem.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Desired outcome
+      description: Describe what a user or operator should see once this is done. Focus on the outcome, not the implementation.
+    validations:
+      required: true

@@ -1,8 +1,9 @@
 """Process-wide LangGraph store for user memory.
 
-Uses Postgres with pgvector when DATABASE_URL is set and an in-memory store
-otherwise. Owns setup, shutdown, the readiness check, and search(), the
-single read path the other memory modules use.
+The store uses PostgreSQL with pgvector when DATABASE_URL is set and an
+in-memory store otherwise. This module manages the store's lifecycle and
+readiness check. It also provides `search`, the shared read path for the other
+memory modules.
 """
 
 from __future__ import annotations
@@ -22,34 +23,43 @@ from ..settings import get_settings
 logger = logging.getLogger(__name__)
 
 FACTS = "facts"
-# Raw chat turns from older builds. Nothing writes here anymore. The name is kept so cleanup can still delete what those builds stored.
+# Legacy namespace for raw chat turns.
+# Nothing writes to it, but clear_memory still deletes its contents.
 EPISODES = "episodes"
 
-# The user_id is the key that separates one user's stored memory from another's. LangGraph matches that key as a SQL LIKE pattern without escaping, so the allowlist excludes the wildcards ("%", "_") and the separator ".". A hostile user_id therefore cannot match another user's namespace. Every entry point checks it.
+# user_id is the namespace key that isolates each user's memory.
+# LangGraph matches namespaces using unescaped SQL LIKE patterns.
+# The allowed characters exclude the wildcards "%" and "_" and the separator ".".
 _USER_ID_RE = re.compile(r"^[A-Za-z0-9@:+=~-]{1,128}$")
 
 
 def is_valid_user_id(user_id: str | None) -> bool:
-    """True when ``user_id`` is safe to use as a memory namespace key."""
+    """Return whether ``user_id`` is safe to use as a memory namespace key."""
     return bool(user_id) and bool(_USER_ID_RE.match(user_id))
 
 
-# Postgres connection pool size. Without a pool, langgraph shares one connection and every memory operation waits its turn on it.
+# PostgreSQL connection pool size.
+# Without a pool, LangGraph runs every memory operation on a single connection.
 _PG_POOL_MIN = 1
 _PG_POOL_MAX = 10
+# Advisory lock key that serializes store setup across worker processes.
 _PG_SETUP_LOCK_ID = 4848217165257290356
 
+# Schema that holds the memory tables.
 _PG_SCHEMA = "agent_memory"
 
+# Embedding model settings.
+# The halfvec type is required to index 3,072 dimensions (see _index_config).
 _EMBED_DIMS = 3072
 _EMBED_MODEL = "text-embedding-3-large"
 _PG_VECTOR_TYPE = "halfvec"
 
 
 def _embeddings() -> OpenAIEmbeddings | None:
-    """OpenAI embeddings for semantic search. None when OPENAI_API_KEY is unset.
+    """Return the embedding model for semantic search, or None without OPENAI_API_KEY.
 
-    Without embeddings the store still works, but recall degrades to recency.
+    Without embeddings, the store lists facts in storage order instead of
+    ranking them by similarity.
     """
     if not get_settings().openai_api_key:
         return None
@@ -57,6 +67,7 @@ def _embeddings() -> OpenAIEmbeddings | None:
 
 
 def _index_config() -> IndexConfig | None:
+    """Return the vector index configuration, or None without embeddings."""
     embeddings = _embeddings()
     if embeddings is None:
         return None
@@ -66,7 +77,8 @@ def _index_config() -> IndexConfig | None:
             "dims": _EMBED_DIMS,
             "embed": embeddings,
             "fields": ["text"],
-            # pgvector's HNSW index supports at most 2,000 dimensions for vector and 4,000 for halfvec. The large OpenAI model emits 3,072.
+            # pgvector's HNSW index supports 2,000 dimensions for vector.
+            # It supports 4,000 for halfvec, and the model produces 3,072.
             "ann_index_config": {
                 "kind": "hnsw",
                 "vector_type": _PG_VECTOR_TYPE,
@@ -81,10 +93,10 @@ _store_lock = asyncio.Lock()
 
 
 async def setup_store() -> BaseStore:
-    """Create (once) and return the process-wide memory store.
+    """Create the process-wide memory store, or return it if it already exists.
 
-    Postgres when ``DATABASE_URL`` is set, otherwise in-memory. Idempotent and
-    concurrency-safe. Call from the app lifespan or lazily via ensure_store.
+    Use PostgreSQL when ``DATABASE_URL`` is set and an in-memory store
+    otherwise. Concurrent calls are safe.
     """
     global _store, _pg_cm
     async with _store_lock:
@@ -103,9 +115,12 @@ async def setup_store() -> BaseStore:
                     "installed. Add 'langgraph-checkpoint-postgres' and "
                     "'psycopg[binary]' to the project dependencies."
                 ) from exc
+            # Open the PostgreSQL store and run its migrations.
+            # Close the store again if setup fails.
             _pg_cm = AsyncPostgresStore.from_conn_string(
                 _conn_string_with_search_path(db_url),
-                # _index_config's dict carries Postgres-specific keys beyond the shared IndexConfig type.
+                # The index config has PostgreSQL-specific keys.
+                # IndexConfig does not declare them, hence the cast.
                 index=cast(Any, index),
                 pool_config=cast(
                     Any, {"min_size": _PG_POOL_MIN, "max_size": _PG_POOL_MAX}
@@ -127,12 +142,12 @@ async def setup_store() -> BaseStore:
 
 
 async def ensure_store() -> BaseStore:
-    """Return the store, lazily setting it up if the lifespan hasn't run."""
+    """Return the store, creating it if the app lifespan has not run."""
     return _store if _store is not None else await setup_store()
 
 
 async def close_store() -> None:
-    """Tear down the store (e.g. the Postgres pool). Call from app shutdown."""
+    """Close the store and its PostgreSQL connection pool."""
     global _store, _pg_cm
     async with _store_lock:
         if _pg_cm is not None:
@@ -142,11 +157,13 @@ async def close_store() -> None:
 
 
 def store_status() -> dict[str, Any]:
-    """Report the active memory backend for /health. Never touches the DB.
+    """Describe the memory backend for the health endpoint without querying it.
 
-    Before init, reports the backend implied by the environment.
+    Before the store is created, report the backend that the configuration
+    selects.
     """
     settings = get_settings()
+    # Report the active backend, or the configured backend before initialization.
     if _store is not None:
         backend = "postgres" if _pg_cm is not None else "in-memory"
         initialized = True
@@ -164,16 +181,18 @@ def store_status() -> dict[str, Any]:
 
 
 async def _verify_postgres_vector_dimensions(store: Any) -> None:
-    """Fail at startup when the existing vector column has stale dimensions.
+    """Check that the existing vector column matches the embedding model.
 
-    Changing embedding models does not migrate an existing column. Without
-    this check the mismatch would surface only on the first embedding write.
+    Raise RuntimeError on a mismatch. Changing the embedding model does not
+    migrate the column, so a mismatch would surface on the first embedding
+    write.
     """
     if not has_index(store):
         return
     pool = getattr(store, "conn", None)
     if pool is None or not callable(getattr(pool, "connection", None)):
         return
+    # Read the type of the existing embedding column.
     async with cast(Any, pool).connection() as conn, conn.cursor() as cur:
         await cur.execute(
             """
@@ -191,6 +210,7 @@ async def _verify_postgres_vector_dimensions(store: Any) -> None:
         actual = str(row.get("vector_type", ""))
     else:
         actual = str(row[0]) if row else ""
+    # Compare it with the type the embedding model requires.
     expected = f"{_PG_VECTOR_TYPE}({_EMBED_DIMS})"
     if actual and actual != expected:
         raise RuntimeError(
@@ -202,10 +222,9 @@ async def _verify_postgres_vector_dimensions(store: Any) -> None:
 
 
 def _conn_string_with_search_path(db_url: str) -> str:
-    """Append search_path options to a URL-style conn string.
+    """Add the memory schema to the connection string's search_path.
 
-    An explicit `options=` already present in the URL is the operator's
-    choice and wins.
+    Return the URL unchanged if it already sets `options=`.
     """
     if "options=" in db_url:
         return db_url
@@ -215,14 +234,18 @@ def _conn_string_with_search_path(db_url: str) -> str:
 
 
 async def _setup_postgres_store(store: Any, db_url: str) -> None:
-    """Serialize LangGraph's first-run migrations across worker processes."""
+    """Create the memory schema and run LangGraph's migrations.
+
+    An advisory lock serializes the migrations across worker processes.
+    """
     from psycopg import AsyncConnection
 
-    # Dedicated autocommit connection for the advisory lock: borrowing from the store's own pool during setup can deadlock a small pool.
+    # Use a dedicated connection for the advisory lock.
+    # Taking one from the store's pool during setup can deadlock a small pool.
     async with await AsyncConnection.connect(db_url, autocommit=True) as conn:
         try:
-            # The schema name is written out here rather than composed from
-            # _PG_SCHEMA, so nothing can be injected into this statement. Keep the two in sync.
+            # Use a literal schema name to keep the statement free of interpolation.
+            # Keep it in sync with _PG_SCHEMA.
             await conn.execute("CREATE SCHEMA IF NOT EXISTS agent_memory")
         except Exception as exc:
             raise RuntimeError(
@@ -231,8 +254,9 @@ async def _setup_postgres_store(store: Any, db_url: str) -> None:
                 "existing schema it can write to (ask ops for: GRANT "
                 f"USAGE, CREATE ON SCHEMA {_PG_SCHEMA} TO <role>)."
             ) from exc
-        # Poll pg_try_advisory_lock instead of blocking in pg_advisory_lock:
-        # LangGraph runs CREATE INDEX CONCURRENTLY, which waits on every older open transaction, so a worker parked inside the blocking SELECT would deadlock the worker holding the lock.
+        # Poll for the advisory lock to avoid blocking another worker's migration.
+        # CREATE INDEX CONCURRENTLY waits for older transactions to finish.
+        # A worker blocked in pg_advisory_lock would hold such a transaction open.
         while True:
             cursor = await conn.execute(
                 "SELECT pg_try_advisory_lock(%s)", (_PG_SETUP_LOCK_ID,)
@@ -248,7 +272,7 @@ async def _setup_postgres_store(store: Any, db_url: str) -> None:
 
 
 async def store_is_ready() -> bool:
-    """Check that the configured store can answer a real query."""
+    """Return whether the store can answer a query."""
     try:
         store = await ensure_store()
         await store.asearch(("healthcheck", FACTS), limit=1)
@@ -259,14 +283,17 @@ async def store_is_ready() -> bool:
 
 
 def has_index(store: BaseStore) -> bool:
+    """Return whether the store supports semantic search."""
     return getattr(store, "index_config", None) is not None
 
 
 def now_iso() -> str:
+    """Return the current UTC time in ISO 8601 format."""
     return datetime.now(UTC).isoformat()
 
 
 def item_text(item: SearchItem) -> str:
+    """Return the fact text stored in an item."""
     return str(item.value.get("text", "")).strip()
 
 
@@ -279,17 +306,21 @@ async def search(
     offset: int = 0,
     suppress_errors: bool = True,
 ) -> list[SearchItem]:
-    """Semantic search when the store is indexed, else a recency listing.
+    """Search a namespace, or list its items when no query or index is available.
 
-    Never raises: a failed lookup returns ``[]`` so memory degrades instead of
-    breaking the turn. Backend caveat: no-query listings are newest-first on
-    Postgres but insertion-order (oldest-first) on the dev/CI InMemoryStore,
-    so order-dependent behavior differs between local runs and production.
+    Log a failed lookup and return an empty list by default, so that a memory
+    failure does not fail the request. Pass ``suppress_errors=False`` to raise
+    instead.
+
+    Listings without a query are ordered newest first on PostgreSQL and oldest
+    first on InMemoryStore. Order-dependent behavior therefore differs between
+    production and local runs.
     """
     if not is_valid_user_id(namespace[0]):
-        # Every caller has already validated the id, but every read passes through here, so check again and never build a query from an unsafe key.
+        # Revalidate the namespace key at the shared read boundary.
         return []
     try:
+        # Use semantic search when both a query and an index are available.
         if query and has_index(store):
             return await store.asearch(
                 namespace, query=query, limit=limit, offset=offset

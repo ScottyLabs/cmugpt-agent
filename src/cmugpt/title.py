@@ -1,7 +1,7 @@
-"""One-shot chat title generation from a chat's first user message.
+"""Generate a chat title from the chat's first user message.
 
-Called once per chat by the surface server, concurrently with the main
-agent turn, so it must stay cheap.
+The Surface requests a title once per chat, in parallel with the first agent
+request.
 """
 
 import logging
@@ -26,7 +26,7 @@ _SYSTEM_PROMPT = (
 
 
 def _clean(raw: str) -> str | None:
-    """Normalize model output into a display-safe title, or None if empty."""
+    """Clean the model's reply into a title, or return None if it is empty."""
     title = raw.strip().split("\n")[0].strip().strip("\"'" + "\u201c\u201d")
     title = title.rstrip(".!?,;:")
     if not title:
@@ -41,10 +41,12 @@ async def generate_chat_title(first_message: str) -> str | None:
     text = first_message.strip()
     if not get_settings().openrouter_api_key or not text:
         return None
-    # A flagged first message must not be echoed into a title. "New chat" is the surface's default title, so returning it both neutralizes the title and lets the next allowed message claim it.
+    # Do not build a title from a flagged message.
+    # "New chat" is the Surface's default title.
     verdict = await moderate_text(text)
     if verdict.action != ALLOW:
         return "New chat"
+    # Generate the title from the start of the message.
     model = chat_model(get_settings().title_model, temperature=0.0, reasoning_off=True)
     try:
         reply = await model.ainvoke(

@@ -1,9 +1,9 @@
-"""The remember and forget tools exposed to the model.
+"""The remember and forget tools available to the model.
 
-Both are bound to a single user_id at construction, so a call cannot reach
-another user's memory. The graph identifies them by the metadata marker set
-here rather than by name, since an MCP server could publish a tool that is
-also named remember.
+Each tool is bound to one user_id when it is built, so the model cannot direct
+a call at another user's memory. The graph identifies these tools by a metadata
+marker rather than by name, because an MCP server could publish a tool with the
+same name.
 """
 
 from __future__ import annotations
@@ -18,21 +18,22 @@ from .facts import add_fact, forget, resolve_forget_targets
 from .manage import clear_memory
 from .store import is_valid_user_id
 
-# Names of the model-callable memory tools. Trust is decided by the metadata marker below, never by name.
+# Names of the memory tools.
 REMEMBER_TOOL = "remember"
 FORGET_TOOL = "forget"
 
-# BaseTool.metadata marker set by build_memory_tools. The graph trusts only tools carrying it: an MCP server could publish its own "remember" tool, and that one must stay untrusted.
+# Metadata key that marks the internal memory tools.
+# The graph trusts only tools that carry it.
 INTERNAL_MEMORY_METADATA = "cmugpt_internal_memory"
 
 
 def is_internal_memory_tool(tool: BaseTool) -> bool:
-    """True only for the trusted per-user memory tools built in this module."""
+    """Return whether the tool is an internal memory tool built in this module."""
     return bool((tool.metadata or {}).get(INTERNAL_MEMORY_METADATA))
 
 
 class MemoryWriteResult(TypedDict):
-    """Trusted result returned by the remember tool to the graph."""
+    """Result the remember tool returns to the graph."""
 
     message: str
     memory_id: str
@@ -79,10 +80,10 @@ class _ForgetArgs(BaseModel):
 
 
 def build_memory_tools(store: BaseStore, user_id: str) -> list[BaseTool]:
-    """Model-callable remember/forget tools bound to one user's namespace.
+    """Build the remember and forget tools for one user's memory namespace.
 
-    ``user_id`` is captured in the closure, never model-supplied, so the tools
-    cannot touch another user's memory. An unsafe id yields no tools.
+    ``user_id`` is fixed when the tools are built and is never supplied by the
+    model. Return an empty list for an invalid id.
     """
     if not is_valid_user_id(user_id):
         return []
@@ -110,6 +111,7 @@ def build_memory_tools(store: BaseStore, user_id: str) -> list[BaseTool]:
         everything: bool = False,
         confirmed: bool = False,
     ) -> str:
+        # Clear all of the user's memory.
         if everything:
             removed = await clear_memory(store, user_id)
             if removed == 0:
@@ -118,7 +120,9 @@ def build_memory_tools(store: BaseStore, user_id: str) -> list[BaseTool]:
         queries = [q for q in (facts or []) if isinstance(q, str) and q.strip()]
         if not queries:
             return "No matching memory found to forget."
-        # Removing several facts at once requires the user's explicit confirmation. The prompt alone cannot enforce this: a model can read a singular request ("forget my allergy") as a category and expand it to every matching fact, so the tool refuses instead and reports what would be removed.
+        # Require confirmation before removing several facts.
+        # A model may expand "forget my allergy" to every matching fact.
+        # The tool first reports what would be removed.
         if len(queries) > 1 and not confirmed:
             resolved = await resolve_forget_targets(store, user_id, queries)
             if not resolved:
@@ -129,6 +133,7 @@ def build_memory_tools(store: BaseStore, user_id: str) -> list[BaseTool]:
                 "Confirm with the user exactly which of these to forget, "
                 "then call forget again with confirmed=true."
             )
+        # Forget each requested fact and group the results.
         forgotten: list[str] = []
         ambiguous: list[str] = []
         unmatched = 0
@@ -143,7 +148,8 @@ def build_memory_tools(store: BaseStore, user_id: str) -> list[BaseTool]:
             else:
                 unmatched += 1
         if not forgotten:
-            # Ambiguity outranks a plain no-match: the model must ask the user which fact they meant rather than report failure.
+            # Prefer the ambiguity message over a plain no-match.
+            # The model can then ask the user which fact they meant.
             return ambiguous[0] if ambiguous else "No matching memory found to forget."
         summary = "Forgot: " + "; ".join(forgotten)
         if ambiguous:

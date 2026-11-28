@@ -1,8 +1,7 @@
-"""Factory for the OpenRouter chat model clients.
+"""Create OpenRouter chat model clients.
 
-All ChatOpenAI instances are created here, so the agent graph, memory
-extraction, and title generation share one cached client per configuration.
-A reused client keeps its HTTP connection open across calls.
+The agent graph, memory extraction, and title generation all get their clients
+here. Clients are cached by configuration, so HTTP connections are reused.
 """
 
 from functools import lru_cache
@@ -24,12 +23,14 @@ def _build(
     stream_usage: bool,
     reasoning_off: bool,
 ) -> ChatOpenAI:
+    """Build and cache a client for one configuration."""
     extra: dict[str, Any] = {}
     if stream_usage:
-        # The final streamed chunk then carries measured token counts, which the daily budget records instead of an estimate from text length.
+        # Request token usage in the final streamed chunk.
+        # The daily budget then records actual usage instead of an estimate.
         extra["stream_usage"] = True
     if reasoning_off:
-        # Reasoning models emit a thinking phase before the answer. Callers that need a one-line reply, such as title generation, disable it.
+        # Disable reasoning for short replies such as chat titles.
         extra["extra_body"] = {"reasoning": {"enabled": False}}
     return ChatOpenAI(
         model=model,
@@ -47,9 +48,9 @@ def chat_model(
     stream_usage: bool = False,
     reasoning_off: bool = False,
 ) -> ChatOpenAI:
-    """Return a cached client for `model` under the current API key.
+    """Return a cached client for `model` that uses the current API key.
 
-    The key is read on every call and is part of the cache key, so a rotated
+    The key is read on each call and is part of the cache key, so a rotated
     OPENROUTER_API_KEY takes effect without a restart.
     """
     key = get_settings().openrouter_api_key

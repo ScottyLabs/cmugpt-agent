@@ -35,7 +35,7 @@
           scottylabs = {
             project.name = "cmugpt-agent";
 
-            # the agent runs CREATE EXTENSION vector on setup
+            # The agent runs CREATE EXTENSION vector during setup.
             postgres = {
               enable = true;
               extensions = e: [

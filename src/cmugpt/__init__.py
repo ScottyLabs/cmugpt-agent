@@ -1,6 +1,6 @@
-"""Bark, the CMU campus agent.
+"""Bark Agent, the backend for the CMU campus assistant.
 
-Entry points live in the submodules: cmugpt.graph for run_agent and
-stream_agent_response, cmugpt.schema for the request and response models,
-and cmugpt.api for the FastAPI app.
+The main entry points are `run_agent` and `stream_agent_response` in
+cmugpt.graph, the request and response models in cmugpt.schema, and the FastAPI
+app in cmugpt.api.
 """

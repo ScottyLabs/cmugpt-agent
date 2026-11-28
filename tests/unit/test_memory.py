@@ -1,9 +1,9 @@
-"""Offline tests for persistent user memory (cmugpt.memory).
+"""Unit tests for per-user memory (cmugpt.memory).
 
-These run with no database and no network: an ``InMemoryStore`` backs the store
-and a deterministic bag-of-words embedding stands in for OpenAI, so semantic
-search, dedup, and forget behave deterministically. The live extraction pass
-(``learn``) calls an LLM and is covered by the scripts in tests/live instead.
+The tests need no database or network. They use an ``InMemoryStore`` and a
+deterministic bag-of-words embedding in place of OpenAI, so semantic search,
+deduplication, and forget give repeatable results. `learn` is tested with a
+stubbed extraction model.
 """
 
 import re
@@ -21,10 +21,10 @@ _EMBED_DIMS = 64
 
 
 def _fake_embed(texts: Sequence[str]) -> list[list[float]]:
-    """Deterministic L2-normalized bag-of-words vectors.
+    """Return L2-normalized bag-of-words vectors.
 
-    Texts that share words get high cosine similarity, which is all the memory
-    logic needs to exercise semantic search, dedup, and forget without a model.
+    Texts that share words have high cosine similarity, which is enough to
+    exercise semantic search, deduplication, and forget without a model.
     """
     vectors: list[list[float]] = []
     for text in texts:
@@ -37,6 +37,7 @@ def _fake_embed(texts: Sequence[str]) -> list[list[float]]:
 
 
 def _indexed_store() -> InMemoryStore:
+    """Return an in-memory store indexed with the fake embedding."""
     index = cast(
         IndexConfig,
         {"dims": _EMBED_DIMS, "embed": _fake_embed, "fields": ["text"]},
@@ -67,7 +68,7 @@ async def test_recall_roundtrip_and_isolation() -> None:
         "facts are wrapped as untrusted data (injection defense)",
     )
 
-    # A different user shares nothing.
+    # Another user's recall returns nothing.
     other = await memory.recall(store, "u2", "anything at all")
     assert_equal(other, "", "recall is isolated per user")
 
@@ -83,7 +84,7 @@ async def test_dedup_skips_duplicates() -> None:
     facts = await memory.list_facts(store, "u1")
     assert_equal(len(facts), 1, "only one fact persisted")
 
-    # Re-remembering must read as success to the tool layer, never an error.
+    # Saving the same fact again reports success rather than an error.
     tools = memory.build_memory_tools(store, "u1")
     remember = next(t for t in tools if t.name == memory.REMEMBER_TOOL)
     receipt = await remember.ainvoke({"fact": "Lives in Morewood"})
@@ -152,7 +153,8 @@ async def test_forget_tool_scales_from_one_to_everything() -> None:
     await memory.add_fact(store, "u1", "Prefers window seats")
     await memory.add_fact(store, "u1", "Majors in ECE")
 
-    # Several facts in one call without confirmation: nothing is removed and the would-be deletions are reported for the user to confirm.
+    # A call that names several facts needs confirmation.
+    # Without it, the tool removes nothing and reports what it would delete.
     preview = await forget_tool.ainvoke(
         {"facts": ["allergic to peanuts", "prefers window seats"]}
     )
@@ -165,7 +167,8 @@ async def test_forget_tool_scales_from_one_to_everything() -> None:
         len(await memory.list_facts(store, "u1")), 3, "unconfirmed call deletes nothing"
     )
 
-    # The same call with confirmed=true removes the named facts, reporting an entry that matches nothing.
+    # With confirmed=true, the named facts are removed.
+    # The unmatched entry is reported.
     multi = await forget_tool.ainvoke(
         {
             "facts": ["allergic to peanuts", "prefers window seats", "owns a boat"],
@@ -178,7 +181,7 @@ async def test_forget_tool_scales_from_one_to_everything() -> None:
     remaining = await memory.list_facts(store, "u1")
     assert_equal(len(remaining), 1, "exactly the named facts were removed")
 
-    # Everything: wipes the store and reports the count.
+    # everything=true clears the user's memory and reports the count.
     receipt = await forget_tool.ainvoke({"everything": True})
     assert_true("Forgot all 1" in receipt, "clear-all reports the count")
     assert_equal(await memory.list_facts(store, "u1"), [], "all facts removed")
@@ -189,7 +192,7 @@ async def test_forget_tool_scales_from_one_to_everything() -> None:
     noargs = await forget_tool.ainvoke({})
     assert_true("No matching" in noargs, "no arguments is a no-op")
 
-    # A single fact is just a one-entry list.
+    # A single fact needs no confirmation.
     await memory.add_fact(store, "u1", "Allergic to peanuts")
     single = await forget_tool.ainvoke({"facts": ["allergic to peanuts"]})
     assert_true("Forgot" in single, "single-fact forget still works")
@@ -203,7 +206,8 @@ async def test_forget_asks_when_ambiguous() -> None:
     await memory.add_fact(store, "u1", "Allergic to peanuts")
     await memory.add_fact(store, "u1", "Allergic to shellfish")
 
-    # A query matching both facts equally must delete nothing and surface the candidates so the model can ask the user to choose.
+    # Use matching similarity scores to exercise ambiguous deletion.
+    # Nothing is deleted, and both candidates are reported.
     reply = await forget_tool.ainvoke({"facts": ["allergic"]})
     assert_true(
         "several remembered facts could match" in reply,
@@ -213,7 +217,7 @@ async def test_forget_asks_when_ambiguous() -> None:
     items = await memory.list_facts(store, "u1")
     assert_equal(len(items), 2, "nothing was deleted on ambiguity")
 
-    # A confirmed exact restatement deletes only the chosen fact.
+    # An exact restatement deletes only that fact.
     confirmed = await forget_tool.ainvoke({"facts": ["Allergic to peanuts"]})
     assert_true("Forgot: Allergic to peanuts" in confirmed, "exact quote deletes")
     remaining = await memory.list_facts(store, "u1")
@@ -240,7 +244,7 @@ async def test_memory_tools_write_to_namespace() -> None:
     facts = await memory.list_facts(store, "u1")
     assert_true(any("ECE" in fact["text"] for fact in facts), "fact was written")
 
-    # The user id is captured in the closure, so u2 never sees it.
+    # The tools are bound to u1, so u2 has no facts.
     assert_equal(await memory.list_facts(store, "u2"), [], "tools are user-scoped")
 
 
@@ -250,7 +254,8 @@ async def test_user_id_wildcard_cannot_cross_read() -> None:
     await memory.add_fact(store, "alice", "Alice is allergic to shellfish")
     await memory.add_fact(store, "bob", "Bob lives in Morewood")
 
-    # '%' / '_' are SQL LIKE wildcards. The allowlist must reject them so they never reach the store's (unescaped) LIKE prefix match.
+    # "%" and "_" are SQL LIKE wildcards.
+    # The allowlist rejects them before they reach the store's unescaped LIKE match.
     assert_true(not memory.is_valid_user_id("%"), "'%' rejected")
     assert_true(not memory.is_valid_user_id("_"), "'_' rejected")
     assert_true(not memory.is_valid_user_id("a.b"), "namespace separator rejected")
@@ -258,13 +263,13 @@ async def test_user_id_wildcard_cannot_cross_read() -> None:
     assert_true(not memory.is_valid_user_id("x" * 129), "over-long rejected")
     assert_true(memory.is_valid_user_id("alice-123"), "normal id accepted")
 
-    # The whole read surface must yield nothing for a wildcard id, not a dump.
+    # Every read with a wildcard id returns nothing.
     assert_equal(await memory.recall(store, "%", "anything"), "", "recall blocked")
     assert_equal(await memory.list_facts(store, "%"), [], "list blocked")
     forget_msg = await memory.forget(store, "%", "shellfish")
     assert_true("No matching" in forget_msg, "forget blocked")
 
-    # A wildcard-id write is a no-op (never pollutes a real namespace).
+    # A write with a wildcard id is skipped.
     blocked_key, blocked_status = await memory.add_fact(store, "%", "injected")
     assert_true(blocked_key is None, "write blocked")
     assert_equal(blocked_status, "skipped", "blocked write reports skipped")
@@ -293,6 +298,7 @@ async def test_clear_memory() -> None:
 
 async def test_management_search_and_typed_delete() -> None:
     store = InMemoryStore()
+    # Store a learned fact, a remembered fact, and a legacy raw chat entry.
     await memory.add_fact(
         store, "u1", "Prefers quiet study spaces", source="extraction"
     )
@@ -341,6 +347,8 @@ class _FakeExtractorReply:
 
 
 class _FakeExtractorModel:
+    """Stub extraction model that returns one fixed fact."""
+
     async def ainvoke(self, _messages: Any) -> _FakeExtractorReply:
         return _FakeExtractorReply()
 
@@ -349,7 +357,8 @@ async def test_learn_never_persists_raw_turns() -> None:
     store = InMemoryStore()
     user = "no-raw-chat-user"
     memory.extraction._learn_history.pop(user, None)
-    # The real extractor is a live LLM call, which this offline suite must never make (CI has no model credentials). The stub returns a canned extraction so the rest of learn's write path runs for real.
+    # Replace the extraction model with a stub that returns a fixed fact.
+    # The rest of learn's write path runs without a model call.
     real_extractor = memory.extraction._extractor_model
     memory.extraction._extractor_model = cast(Any, _FakeExtractorModel)
     try:
@@ -372,6 +381,7 @@ async def test_learn_never_persists_raw_turns() -> None:
 
 async def test_clear_memory_beyond_one_page() -> None:
     store = InMemoryStore()
+    # Store more entries than a single deletion batch.
     for i in range(1001):
         await store.aput(
             ("u1", "episodes"),
@@ -400,10 +410,11 @@ async def test_forget_keyword_fallback_without_index() -> None:
 
 
 async def test_growth_caps_prune_oldest() -> None:
+    # Lower the limits so that a few writes exceed the storage limit.
     original_facts = memory.facts.MAX_FACTS
     original_every = memory.facts.CAP_CHECK_EVERY
     memory.facts.MAX_FACTS = 3
-    memory.facts.CAP_CHECK_EVERY = 1  # Amortized cap check, forced on every write.
+    memory.facts.CAP_CHECK_EVERY = 1  # Check the storage limit on every write.
     try:
         store = _indexed_store()
         for i in range(5):
@@ -420,16 +431,14 @@ async def test_growth_caps_prune_oldest() -> None:
 
 
 async def test_explicit_facts_evicted_last() -> None:
-    """At the cap, auto-extracted facts are dropped before explicit saves.
-
-    That holds even when the explicit saves are older.
-    """
+    """Extracted facts are evicted before explicit saves, even older ones."""
     original = memory.facts.MAX_FACTS
     original_every = memory.facts.CAP_CHECK_EVERY
     memory.facts.MAX_FACTS = 3
     memory.facts.CAP_CHECK_EVERY = 1
     try:
         store = _indexed_store()
+        # Save two explicit facts, then three extracted facts.
         await memory.add_fact(store, "u1", "Shellfish allergy warning", source="tool")
         await memory.add_fact(store, "u1", "Morning class preference", source="tool")
         await memory.add_fact(
@@ -459,7 +468,7 @@ async def test_explicit_facts_evicted_last() -> None:
 
 
 def test_learn_rate_limit() -> None:
-    """The learn budget blocks rapid-fire runs and enforces the hourly cap."""
+    """The learn rate limit enforces the minimum interval and the hourly limit."""
     user = "rate-limit-user"
     memory.extraction._learn_history.pop(user, None)
     try:
@@ -475,6 +484,7 @@ def test_learn_rate_limit() -> None:
             "run after the minimum interval is allowed",
         )
 
+        # Request runs at the minimum interval until the hourly limit applies.
         allowed = 2  # The two runs above that were allowed.
         now = 30.0
         for _ in range(200):

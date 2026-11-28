@@ -1,4 +1,4 @@
-"""Assembles the FastAPI application: lifespan, CORS, error envelope, routers."""
+"""FastAPI application setup: lifespan, CORS, error responses, and routers."""
 
 import logging
 from collections.abc import AsyncGenerator
@@ -19,9 +19,11 @@ logger = logging.getLogger(__name__)
 
 
 def _validate_runtime_configuration() -> None:
-    """Refuse to start in production without a database and a shared secret.
+    """Validate the production configuration at startup.
 
-    Starting anyway would run without durable memory or authentication.
+    In production, raise RuntimeError if unauthenticated access is enabled, if
+    the database URL or shared secret is missing, or if the secret is shorter
+    than 32 characters.
     """
     settings = get_settings()
     if not settings.is_production:
@@ -54,9 +56,11 @@ def _validate_runtime_configuration() -> None:
 async def _lifespan(_: FastAPI) -> AsyncGenerator[None]:
     """Open the memory store on startup and close it on shutdown.
 
-    Shutdown waits for background memory writes to finish before closing.
+    Shutdown waits for pending memory extraction tasks before closing the
+    store.
     """
     _validate_runtime_configuration()
+    # Log a warning when the protected routes are open or unavailable.
     settings = get_settings()
     if not settings.agent_shared_secret:
         if settings.agent_allow_unauthenticated:
@@ -79,7 +83,8 @@ async def _lifespan(_: FastAPI) -> AsyncGenerator[None]:
 
 app = FastAPI(lifespan=_lifespan)
 
-# CORS restricts only browser JavaScript running on another origin. It has no effect on direct requests from curl, scripts, or servers, so the bearer secret in deps.py is the access boundary. CORS exists to keep a malicious page from making a visitor's browser call this API.
+# CORS only restricts browser requests from other origins.
+# Access control is the bearer token check in deps.py.
 _allowed_origins = get_settings().allowed_origin_list
 app.add_middleware(
     CORSMiddleware,
@@ -91,7 +96,7 @@ app.add_middleware(
 
 @app.exception_handler(HTTPException)
 async def _http_exception_handler(_: Request, exc: HTTPException) -> JSONResponse:
-    """Emit both `error` and `detail` so older and newer clients both work."""
+    """Return the error under both `error` and `detail` for client compatibility."""
     detail = exc.detail if isinstance(exc.detail, str) else str(exc.detail)
     return JSONResponse(
         status_code=exc.status_code,
@@ -105,7 +110,9 @@ app.include_router(memory.router)
 
 
 def main() -> None:
-    # Uvicorn configures only its own loggers. Configure the root logger so the application's cmugpt.* loggers emit too.
+    """Run the service with uvicorn."""
+    # Configure the root logger so that cmugpt.* loggers produce output.
+    # Uvicorn configures only its own loggers.
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",

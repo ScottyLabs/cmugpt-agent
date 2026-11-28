@@ -1,8 +1,8 @@
 """HTTP layer.
 
-`app` is the ASGI application uvicorn serves and `main` is the
-console-script entry point that runs it under uvicorn. Route handlers live
-in routes/ and the checks they share live in deps.py.
+`app` is the ASGI application, and `main` is the console script entry point
+that runs it with uvicorn. Route handlers are in routes/, and their shared
+checks are in deps.py.
 """
 
 from .server import app, main

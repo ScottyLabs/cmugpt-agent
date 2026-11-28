@@ -1,8 +1,8 @@
-"""Background extraction of durable facts from a completed exchange.
+"""Extract facts about the user from a completed exchange.
 
-Runs after the response is sent, is rate limited per user, and writes only
-the facts the extractor model returns, through add_fact. Raw chat turns are
-never stored.
+Extraction runs in the background after the response and is rate limited per
+user. Only the facts the extraction model returns are stored, through
+`add_fact`. Raw chat messages are not stored.
 """
 
 from __future__ import annotations
@@ -20,12 +20,12 @@ from ..settings import get_settings
 from .facts import add_fact
 from .store import FACTS, item_text, search
 
-# Budget for the background learn() pass. Each run costs one extraction model call.
+# Rate limits for learn(). Each run makes one extraction model call.
 LEARN_MIN_INTERVAL_SECONDS = 2.0
 LEARN_MAX_PER_HOUR = 60
 
 
-# The extraction model reads the exchange and returns an empty list when nothing durable was said.
+# System prompt for the extraction model.
 
 _EXTRACTION_SYSTEM = (
     "You maintain a long-term memory of durable facts about a user across "
@@ -42,14 +42,17 @@ _EXTRACTION_SYSTEM = (
 )
 
 
-# Per-user timestamps of recent learn() runs. In-process only. Bounded below.
+# Timestamps of each user's recent learn() runs, kept per process.
 _learn_history: dict[str, deque[float]] = {}
 
 
 def _learn_allowed(user_id: str, *, now: float | None = None) -> bool:
-    """Per-user budget: minimum gap between runs plus an hourly ceiling."""
+    """Return whether the user may run extraction now, and record the run.
+
+    Enforce a minimum interval between runs and an hourly limit.
+    """
     current = time.monotonic() if now is None else now
-    # Drop idle users so a long-lived process cannot grow the dict forever.
+    # Remove idle users once more than 10,000 are tracked, to bound memory use.
     if len(_learn_history) > 10_000:
         stale = [
             uid
@@ -58,9 +61,11 @@ def _learn_allowed(user_id: str, *, now: float | None = None) -> bool:
         ]
         for uid in stale:
             del _learn_history[uid]
+    # Discard runs older than one hour.
     times = _learn_history.setdefault(user_id, deque())
     while times and current - times[0] > 3600:
         times.popleft()
+    # Enforce the minimum interval and the hourly limit.
     if times and current - times[-1] < LEARN_MIN_INTERVAL_SECONDS:
         return False
     if len(times) >= LEARN_MAX_PER_HOUR:
@@ -70,13 +75,15 @@ def _learn_allowed(user_id: str, *, now: float | None = None) -> bool:
 
 
 def _extractor_model() -> ChatOpenAI:
+    """Return the chat model used for extraction."""
     return chat_model(get_settings().memory_extraction_model, temperature=0.0)
 
 
 def _parse_facts(raw: str) -> list[str]:
-    """Parse the extractor's reply tolerantly: decode the first JSON array.
+    """Return the facts in the first JSON array of the model's reply.
 
-    ``raw_decode`` from the first ``[`` ignores trailing prose entirely.
+    Ignore text before or after the array. Return an empty list if the reply
+    cannot be parsed.
     """
     start = raw.find("[")
     if start == -1:
@@ -100,15 +107,17 @@ async def learn(
     user_text: str,
     assistant_text: str,
 ) -> None:
-    """Background write path: distill durable facts from the latest exchange.
+    """Extract facts from the latest exchange and store them.
 
-    Best-effort, run off the response path, rate-limited per user.
+    Skip extraction when the user's message is empty or the rate limit is
+    reached.
     """
     if not user_text.strip():
         return
     if not _learn_allowed(user_id):
         return
 
+    # Include existing memories to reduce duplicate fact extraction.
     existing = await search(store, (user_id, FACTS), user_text, 12)
     known = "\n".join(f"- {item_text(item)}" for item in existing if item_text(item))
     payload = (
@@ -119,5 +128,6 @@ async def learn(
         [SystemMessage(content=_EXTRACTION_SYSTEM), HumanMessage(content=payload)]
     )
     content = response.content if isinstance(response.content, str) else ""
+    # Save the extracted facts. add_fact merges duplicates.
     for fact in _parse_facts(content):
         await add_fact(store, user_id, fact, source="extraction")

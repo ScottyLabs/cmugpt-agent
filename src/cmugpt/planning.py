@@ -1,9 +1,11 @@
-"""Per-turn planning that runs before the graph.
+"""Select tools and memory resources for each request.
 
-Decides which tool groups to discover and bind, whether the remember and
-forget tools are needed, whether memory recall runs, and how much history to
-carry. Every decision is a regex match or a list slice, with no model call,
-so a conversational turn spends no tokens on tool schemas.
+Planning runs before graph execution. It selects the tool groups the query
+needs and determines whether to recall memory and bind the memory tools. It
+also limits how much history is sent to the model.
+
+Planning uses pattern matching, not a model call. General conversation
+therefore adds no tool schemas to the prompt.
 """
 
 from __future__ import annotations
@@ -26,11 +28,12 @@ from .mcp_tools import (
 from .memory import build_memory_tools, ensure_store
 from .schema import UserInput
 
-# History is billed on every model pass. Sixty messages is thirty exchanges.
+# Limits on the history sent to the model on every pass.
+# Sixty messages are thirty exchanges.
 _HISTORY_MAX_MESSAGES = 60
 _HISTORY_MAX_MESSAGE_CHARS = 12_000
 
-# User turns scanned for tool-group narrowing. Local regex only, no tokens.
+# Number of recent user messages scanned for relevant tool groups.
 _HISTORY_HINT_TURNS = 20
 
 
@@ -59,11 +62,12 @@ _MEMORY_RECALL_RE = re.compile(
 
 
 def helper_messages(query: str) -> list[dict[str, Any]]:
-    """Minimal role/content list for the deterministic helpers."""
+    """Build a single-message history for the guard helpers."""
     return [{"role": "user", "content": query}]
 
 
-# A follow-up such as "what about Wean?" rarely repeats a data keyword, so the last few user turns are scanned as well. A conversation that needed tools then keeps them.
+# Number of recent user messages checked for campus data keywords.
+# A follow-up such as "what about Wean?" rarely repeats one.
 _HISTORY_GATE_TURNS = 4
 
 
@@ -71,7 +75,10 @@ def needs_data_tools(
     query: str,
     message_history: list[dict[str, str]] | None = None,
 ) -> bool:
-    """True when this turn should pay the MCP/tool-schema latency cost."""
+    """Return whether the current turn requires MCP tools.
+
+    Also check recent user messages so follow-up questions keep their tools.
+    """
     if asks_about_tools(query):
         return True
     if should_require_tool(helper_messages(query)):
@@ -84,12 +91,14 @@ def needs_data_tools(
     return any(should_require_tool(helper_messages(text)) for text in recent_user_turns)
 
 
+# Number of recent messages checked for memory-related phrasing.
 _MEMORY_CONTEXT_TURNS = 5
 
 
 def _recent_history_texts(
     message_history: list[dict[str, str]] | None,
 ) -> list[str]:
+    """Return the text of the most recent messages."""
     if not message_history:
         return []
     return [
@@ -100,33 +109,34 @@ def _recent_history_texts(
 
 
 def needs_memory_tools(query: str, history_texts: list[str] | None = None) -> bool:
-    """True when the model needs explicit remember/forget tools this turn."""
+    """Return whether the turn needs the remember and forget tools."""
     if _MEMORY_TOOL_RE.search(query):
         return True
     return any(_MEMORY_TOOL_RE.search(text) for text in history_texts or [])
 
 
 def needs_memory_recall(query: str, history_texts: list[str] | None = None) -> bool:
-    """True when recalled user memory is likely to change the answer."""
+    """Return whether recalled memory is likely to affect the answer."""
     if _MEMORY_RECALL_RE.search(query):
         return True
     return any(_MEMORY_RECALL_RE.search(text) for text in history_texts or [])
 
 
 def _cap_history_text(content: str) -> str:
+    """Truncate a history message to the maximum length."""
     if len(content) <= _HISTORY_MAX_MESSAGE_CHARS:
         return content
-    # Retain the head, since answers front-load the substance that follow-ups reference.
+    # Keep the start of the message, which usually holds what follow-ups refer to.
     return content[:_HISTORY_MAX_MESSAGE_CHARS] + "\n[earlier turn truncated]"
 
 
 def sanitize_history(
     message_history: list[dict[str, str]] | None,
 ) -> list[AnyMessage]:
-    """Convert caller history to sanitized LangChain messages.
+    """Convert client-supplied history to LangChain messages.
 
-    We own the system prompt. Smuggled `system`/`tool` turns are an injection
-    vector, so only `user` and `assistant` turns are carried over.
+    Keep only `user` and `assistant` messages. Client-supplied `system` and
+    `tool` messages could inject instructions.
     """
     if not message_history:
         return []
@@ -146,10 +156,10 @@ def sanitize_history(
 def _history_hint_texts(
     message_history: list[dict[str, str]] | None,
 ) -> list[str]:
-    """User turns supplied to tool-group narrowing.
+    """Return recent user messages for tool-group selection.
 
-    Restricted to user turns because assistant turns reproduce tool data
-    verbatim and would therefore match every group.
+    Assistant messages are excluded because they repeat tool data and would
+    match every group.
     """
     if not message_history:
         return []
@@ -166,17 +176,19 @@ async def prepare_tools_and_store(
     disabled_tools: list[str] | None,
     message_history: list[dict[str, str]] | None,
 ) -> tuple[list[BaseTool], BaseStore | None, bool, bool]:
-    """Plan the turn and prepare only the tools/store it can actually use.
+    """Plan the turn and prepare the tools and memory store it needs.
 
-    Ordinary chat skips MCP discovery, schema binding, and store setup for
-    latency. Every turn still gets the canonical security policy. Disabled
-    tool groups are filtered out first, then the survivors are narrowed to
-    the query so a keyword match cannot re-bind a disabled group. Memory
-    tools are appended after, so a toggle can never remove them.
+    General conversation skips MCP discovery and store setup. Disabled tool
+    groups are removed before tools are selected for the query. Memory tools
+    are added last and are not affected by tool toggles.
+
+    Return the tools to bind, the memory store (or None), whether to recall
+    memory, and whether maps are enabled.
     """
     query = user_input.query
     user_id = user_input.user_id
 
+    # Decide what the turn needs from the query and recent history.
     wants_data_tools = needs_data_tools(query, message_history)
     recent_texts = _recent_history_texts(message_history)
     wants_memory_tools = bool(user_id) and needs_memory_tools(query, recent_texts)
@@ -185,7 +197,7 @@ async def prepare_tools_and_store(
 
     tools: list[BaseTool] = []
     if wants_data_tools:
-        # Narrowing runs after the disabled-group filter so that a keyword match can never re-bind a disabled group.
+        # Exclude disabled tool groups before narrowing by query.
         mcp_tools = filter_tools(await load_mcp_tools(), disabled_tools)
         tools.extend(
             select_tools_for_query(
@@ -193,9 +205,11 @@ async def prepare_tools_and_store(
             )
         )
     if maps_enabled:
-        # Bound outside the data-tools gate on purpose: the map is the model's decision, so the tool must always be in its hands. Keyword gating here would decide navigation before the model could. The tool is local, so it costs no MCP discovery. The price is the catalog section on every turn. Postprocess still validates every proposal, and query inference remains only a fallback.
+        # Bind the local map tool whenever maps are enabled.
+        # The model decides whether to include a map, without keyword matching.
         tools.append(build_show_map_tool())
 
+    # Open the memory store only when recall or the memory tools need it.
     store: BaseStore | None = None
     if recall_enabled or wants_memory_tools:
         store = await ensure_store()

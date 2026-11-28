@@ -1,11 +1,8 @@
-"""Unit tests for deterministic CMU Maps inference in cmugpt.maps.inference.
+"""Unit tests for map inference in cmugpt.maps.inference.
 
-Pure logic tests with no LLM, MCP, or network. Each case pairs a realistic
-query with the map it must produce or the required abstention. Abstentions
-matter as much as hits, since a map on every building mention is worse than
-waiting for location intent.
-
-Run with uv run pytest tests/unit/test_maps.py.
+The tests need no model, MCP server, or network. Each case pairs a query with
+the map it should produce, or with no map. The no-map cases check that a
+building mentioned in passing does not attach one.
 """
 
 from typing import Any
@@ -18,6 +15,7 @@ def _messages(query: str) -> list[dict[str, Any]]:
 
 
 def _summary(query: str, tool_invocations: list[dict[str, Any]] | None = None) -> str:
+    """Summarize the inferred map as `none`, `@CODE`, or `SRC->DEST`."""
     maps = _infer_cmu_maps(_messages(query), tool_invocations or [])
     if not maps.url:
         return "none"
@@ -27,6 +25,7 @@ def _summary(query: str, tool_invocations: list[dict[str, Any]] | None = None) -
 
 
 def assert_case(query: str, expected: str, **kwargs: Any) -> None:
+    """Assert that the query produces the expected map summary."""
     actual = _summary(query, **kwargs)
     if actual != expected:
         raise AssertionError(f"{query!r}: expected {expected}, got {actual}")
@@ -39,7 +38,7 @@ DIRECTIONS_CASES = [
     ("How do I get to Tepper from Morewood Gardens?", "MOR->TEP"),
     ("route between Porter Hall and Hamburg Hall", "PH->HBH"),
     ("walk from GHC to WEH", "GHC->WEH"),
-    # Origin stated as the speaker's position rather than with from.
+    # The origin is the speaker's position rather than a "from" phrase.
     ("I'm at Gates, how do I get to Baker?", "GHC->BH"),
     # A distance question still yields the route between its endpoints.
     ("how far is Gates from Donner?", "DON->GHC"),
@@ -48,24 +47,25 @@ DIRECTIONS_CASES = [
 LOCATION_CASES = [
     ("Where is Gates?", "@GHC"),
     ("where's baker hall", "@BH"),
-    # Apostrophe free typo that a bare word boundary match never catches.
+    # "wheres" without an apostrophe.
     ("wheres hunt library", "@HL"),
     ("Take me to Scaife Hall", "@SH"),
     ("can you show me where Posner Hall is", "@POS"),
     ("Where is Warner Hall? I need to pay my bill", "@WH"),
-    # Both words are shared with MMA, so only a curated alias resolves this.
+    # Both words also appear in MMA's name, so only a curated alias resolves this.
     ("Where is Margaret Morrison?", "@MM"),
     ("maggie mo", "@MM"),
     # A named interior maps to the building that contains it.
     ("Where is Sorrells Library?", "@WEH"),
-    # Room data sits behind auth, the building is what the map can show.
+    # Room data requires authentication, so the map shows the building.
     ("Where is GHC 4301?", "@GHC"),
-    # A message that is only a location needs no intent verb.
+    # A message that is only a location needs no location phrase.
     ("newell simon hall", "@NSH"),
     ("Wean 5310", "@WEH"),
 ]
 
-# Queries that must not produce a map: no location intent, off campus targets, or a building named only in passing.
+# Queries that should not produce a map.
+# They lack location intent, name an off-campus place, or mention a building in passing.
 ABSTAIN_CASES = [
     "Is La Prima open?",
     "What time does the UC gym close?",
@@ -93,7 +93,7 @@ def test_abstentions() -> None:
 
 
 def test_tool_invocations_win_over_query_text() -> None:
-    # A routing tool call carries resolved IDs and outranks query text parsing.
+    # Building codes from a routing tool call take priority over the query text.
     calls = [
         {
             "name": "maps_get_path",
@@ -108,6 +108,7 @@ def test_tool_invocations_win_over_query_text() -> None:
 
 
 def _show_map_call(destination: Any, origin: Any = None) -> dict[str, Any]:
+    """Build a recorded maps_show_map call."""
     args: dict[str, Any] = {"destination": destination}
     if origin is not None:
         args["origin"] = origin
@@ -115,7 +116,7 @@ def _show_map_call(destination: Any, origin: Any = None) -> dict[str, Any]:
 
 
 def test_show_map_decides_location() -> None:
-    # The model's call wins even when no pattern can see intent in the query.
+    # The model's map call is used even when the query matches no location pattern.
     assert_case(
         "any coffee around maggie mo?",
         "@MM",
@@ -124,7 +125,7 @@ def test_show_map_decides_location() -> None:
 
 
 def test_show_map_decides_directions() -> None:
-    # Phrasing the regexes cannot parse, resolved by the model from context.
+    # The patterns cannot parse this phrasing, so the model's call decides the route.
     assert_case(
         "im at mudge rn, whats the fastest way to my 9am in wean",
         "MUD->WEH",
@@ -141,19 +142,19 @@ def test_show_map_same_origin_and_destination_is_location() -> None:
 
 
 def test_show_map_invalid_codes_fall_back() -> None:
-    # A hallucinated destination degrades to regex inference of the query.
+    # An unknown destination falls back to pattern inference from the query.
     assert_case(
         "Where is Gates?",
         "@GHC",
         tool_invocations=[_show_map_call("ZZZ")],
     )
-    # A hallucinated origin degrades to a location map, not a broken route.
+    # An unknown origin produces a location map instead of a route.
     assert_case(
         "Where is Gates?",
         "@GHC",
         tool_invocations=[_show_map_call("GHC", origin="ZZZ")],
     )
-    # Junk argument shapes are ignored entirely.
+    # Arguments of the wrong type are ignored.
     assert_case(
         "Where is Gates?",
         "@GHC",
@@ -162,7 +163,7 @@ def test_show_map_invalid_codes_fall_back() -> None:
 
 
 def test_show_map_last_call_wins() -> None:
-    # The model corrected itself mid turn, the final decision stands.
+    # When the model calls the tool twice, the last call is used.
     assert_case(
         "show my route",
         "MUD->STE",
@@ -174,7 +175,8 @@ def test_show_map_last_call_wins() -> None:
 
 
 def test_show_map_outranks_routing_tool_ids() -> None:
-    # Mid reasoning data lookups may involve other buildings. The explicit presentation call is what the user should see.
+    # Earlier lookups may involve other buildings.
+    # The explicit map call determines what the user sees.
     calls = [
         {"name": "maps_get_path", "arguments": {"start_id": "TEP", "end_id": "MM"}},
         _show_map_call("GHC", origin="MUD"),
@@ -186,7 +188,8 @@ def test_show_map_tool_schema_matches_catalog() -> None:
     from cmugpt.maps.buildings import LOCATION_ID_TO_LABEL
     from cmugpt.maps.tool import BuildingCode, build_show_map_tool
 
-    # StrEnum members are their own values. str() avoids ty tripping on the runtime built enum's attributes.
+    # StrEnum members equal their values.
+    # Calling str() avoids a ty error on the dynamically built enum.
     codes = {str(member) for member in BuildingCode}
     if codes != set(LOCATION_ID_TO_LABEL):
         raise AssertionError("BuildingCode enum diverged from the catalog")
@@ -199,7 +202,8 @@ def test_show_map_tool_schema_matches_catalog() -> None:
 
 
 def test_map_intent_matches_inference() -> None:
-    # query_has_map_intent gates answer buffering. It must say yes wherever inference maps and no wherever inference abstains.
+    # query_has_map_intent decides whether an answer is buffered.
+    # It must agree with inference on every case.
     for query, _ in DIRECTIONS_CASES + LOCATION_CASES:
         if not query_has_map_intent(query):
             raise AssertionError(f"{query!r}: inference maps, intent says no")

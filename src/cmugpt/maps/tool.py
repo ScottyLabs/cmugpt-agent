@@ -1,12 +1,12 @@
-"""The maps_show_map tool, the model's channel for map decisions.
+"""The maps_show_map tool, which the model calls to attach a campus map.
 
-The model decides when a map belongs on the answer and which places it shows
-by calling this tool. The argument schema is an enum of catalog codes, so a
-nonexistent place fails validation before reaching the guard, which
-revalidates anyway. The tool returns a confirmation string only. The guard in
-maps/inference.py builds the URL and payload, never the model.
+The model decides whether an answer needs a map and which buildings it shows.
+The tool's arguments are limited to catalog building codes, and the map guard
+in maps/inference.py validates them again before building the URL. The tool
+itself returns only a confirmation message.
 
-Kept separate from maps/inference.py so that module remains framework-free.
+This module is separate from maps/inference.py so that inference has no
+LangChain dependency.
 """
 
 from enum import StrEnum
@@ -17,7 +17,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from .buildings import LOCATION_ID_TO_LABEL
 from .inference import SHOW_MAP_TOOL_NAME
 
-# Codes like 2SC are not valid Python identifiers, so member names carry a prefix. Only the bare code values appear in the JSON schema and in the args the model sends.
+# Enum member names carry a prefix, since codes such as 2SC are not valid identifiers.
+# The JSON schema and the model's arguments use the plain codes.
 BuildingCode = StrEnum(
     "BuildingCode",
     {f"B_{code}": code for code in sorted(LOCATION_ID_TO_LABEL)},
@@ -44,11 +45,12 @@ class ShowMapArgs(BaseModel):
 
 
 def _label(code: str) -> str:
+    """Return the building name for a code, or the code if it is unknown."""
     return LOCATION_ID_TO_LABEL.get(code, code)
 
 
 def _show_map(destination: str, origin: str | None = None) -> str:
-    # StrEnum members are str, so str annotations stay truthful for the validated values langchain passes in.
+    # LangChain passes validated StrEnum members, which are also strings.
     dest = str(destination)
     src = str(origin) if origin is not None else None
     if src and src != dest:
@@ -60,7 +62,7 @@ def _show_map(destination: str, origin: str | None = None) -> str:
 
 
 def build_show_map_tool() -> StructuredTool:
-    """The tool object to bind alongside the MCP tools when maps are enabled."""
+    """Build the map tool, which is bound whenever maps are enabled."""
     return StructuredTool.from_function(
         func=_show_map,
         name=SHOW_MAP_TOOL_NAME,

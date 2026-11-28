@@ -1,9 +1,9 @@
-"""Input and output moderation via OpenAI's free moderation endpoint.
+"""Input and output moderation using OpenAI's moderation endpoint.
 
-User messages are screened before the graph runs, and finished replies are
-screened before the final payload is returned, replacing them retroactively
-when a category trips. Self-harm signals take priority and route to campus
-support resources rather than a refusal.
+User messages are screened before the agent runs, and finished answers are
+screened before the final payload is returned. A flagged answer is replaced.
+Self-harm categories take priority and return campus support resources instead
+of a refusal.
 """
 
 import logging
@@ -24,8 +24,8 @@ ALLOW = "allow"
 REFUSE = "refuse"
 SELF_HARM = "self_harm"
 
-# Score thresholds (0..1) per category id as returned by the endpoint.
-# Self-harm categories route to support resources instead of a refusal.
+# Score thresholds, from 0 to 1, for each moderation category.
+# Self-harm categories return support resources instead of a refusal.
 _SELF_HARM_THRESHOLDS = {
     "self-harm": 0.5,
     "self-harm/intent": 0.4,
@@ -65,6 +65,8 @@ REDACTED_RESPONSE = (
 
 
 class Verdict(NamedTuple):
+    """A moderation decision and the categories that triggered it."""
+
     action: str
     categories: list[str]
 
@@ -73,6 +75,7 @@ _ALLOW_VERDICT = Verdict(ALLOW, [])
 
 
 def _exceeded(scores: dict, thresholds: dict[str, float]) -> list[str]:
+    """Return the categories whose scores meet or exceed their thresholds."""
     flagged = []
     for category, threshold in thresholds.items():
         score = scores.get(category)
@@ -82,7 +85,11 @@ def _exceeded(scores: dict, thresholds: dict[str, float]) -> list[str]:
 
 
 async def moderate_text(text: str) -> Verdict:
-    """Classify ``text``, failing open to ALLOW on any error."""
+    """Classify ``text`` with the moderation endpoint.
+
+    Returns ALLOW if the API key is unset, the text is empty, or the request
+    fails.
+    """
     api_key = get_settings().openai_api_key
     if not api_key or not text.strip():
         return _ALLOW_VERDICT
@@ -93,6 +100,7 @@ async def moderate_text(text: str) -> Verdict:
                 headers={"Authorization": f"Bearer {api_key}"},
                 json={"model": _MODERATION_MODEL, "input": text},
             )
+        # Allow the text if the response is missing or malformed.
         if res.status_code != 200:
             logger.warning("moderation: OpenAI returned %s, allowing", res.status_code)
             return _ALLOW_VERDICT
@@ -104,6 +112,7 @@ async def moderate_text(text: str) -> Verdict:
         if not isinstance(scores, dict):
             logger.warning("moderation: unexpected response shape, allowing")
             return _ALLOW_VERDICT
+        # Self-harm categories take priority over refusals.
         self_harm = _exceeded(scores, _SELF_HARM_THRESHOLDS)
         if self_harm:
             return Verdict(SELF_HARM, self_harm)
@@ -117,6 +126,7 @@ async def moderate_text(text: str) -> Verdict:
 
 
 def _canned_response(text: str) -> AgentResponse:
+    """Build the response for a moderation outcome."""
     return AgentResponse(
         thought=Thought(reasoning="Moderation policy response", confidence=1.0),
         action=ActionType.RESPOND,
@@ -127,12 +137,12 @@ def _canned_response(text: str) -> AgentResponse:
 
 
 def blocked_input_response(action: str) -> AgentResponse:
-    """The full reply for a blocked user message."""
+    """Return the response for a blocked user message."""
     text = SELF_HARM_RESPONSE if action == SELF_HARM else REFUSAL_RESPONSE
     return _canned_response(text)
 
 
 def redacted_output_response(action: str) -> AgentResponse:
-    """The replacement for an agent reply that tripped moderation."""
+    """Return the replacement for an answer flagged by moderation."""
     text = SELF_HARM_RESPONSE if action == SELF_HARM else REDACTED_RESPONSE
     return _canned_response(text)

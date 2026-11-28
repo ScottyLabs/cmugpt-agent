@@ -1,7 +1,7 @@
-"""CI smoke tests for the Bark agent HTTP surface.
+"""Unit tests for the HTTP API, request planning, and tool filtering.
 
-They make no live OpenRouter or MCP calls, so CI runs without secrets. The
-scripts in tests/live exercise the real services.
+The tests run offline with a stubbed agent and make no OpenRouter or MCP
+requests. Live evaluations are in evals/.
 """
 
 import os
@@ -27,6 +27,7 @@ from cmugpt.schema import ActionType, AgentResponse, Thought, UserInput
 
 @contextmanager
 def temporary_env(name: str, value: str | None) -> Generator[None]:
+    """Set or unset an environment variable for the duration of a block."""
     original = os.environ.get(name)
     if value is None:
         os.environ.pop(name, None)
@@ -58,6 +59,7 @@ async def fake_run_agent(
     message_history: list[dict[str, str]] | None = None,
     disabled_tools: list[str] | None = None,
 ) -> AgentResponse:
+    """Stand in for run_agent and echo the request fields it received."""
     history_count = len(message_history or [])
     off = ",".join(disabled_tools or [])
     return AgentResponse(
@@ -74,7 +76,8 @@ async def fake_run_agent(
 
 @pytest.fixture(autouse=True)
 def _no_shared_secret(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Keep the suite independent of a developer's local .env. The dedicated shared-secret tests below set and verify authentication explicitly.
+    # Clear the authentication settings so the tests do not depend on a local .env.
+    # The shared-secret tests set them explicitly.
     monkeypatch.delenv("AGENT_SHARED_SECRET", raising=False)
     monkeypatch.delenv("AGENT_ENV", raising=False)
     monkeypatch.setenv("AGENT_ALLOW_UNAUTHENTICATED", "1")
@@ -82,7 +85,8 @@ def _no_shared_secret(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture
 def client() -> Iterator[TestClient]:
-    # Entering the client runs the app lifespan, so each test opens and closes its own memory store on the event loop that serves its requests. A store left open by an earlier test stays bound to that test's closed loop and fails the next query.
+    # Run the app lifespan for each test.
+    # The memory store then opens and closes on the test's own event loop.
     with (
         patch.object(agent_routes, "run_agent", fake_run_agent),
         TestClient(app_module.app) as test_client,
@@ -166,7 +170,8 @@ def test_agent_respond_enforces_input_caps(client: TestClient) -> None:
 
 
 def test_memory_endpoints_reject_wildcard_user_id(client: TestClient) -> None:
-    # A LIKE-wildcard user_id must be rejected at the boundary, not reach the store (where it would match every user's namespace).
+    # Reject a wildcard user_id before it reaches the store.
+    # The store would match it against every user's namespace.
     body_wildcard = client.post(
         "/agent/respond",
         json={"query": "Hi", "user_id": "%"},
@@ -221,7 +226,7 @@ def test_missing_shared_secret_fails_closed(client: TestClient) -> None:
     )
     assert_equal(health.status_code, HTTPStatus.OK, "health stays public")
 
-    # The development opt-in never applies in production, even if the startup check were bypassed.
+    # Production ignores the opt-in even when startup validation is bypassed.
     with temporary_env("AGENT_ENV", "production"):
         blocked = client.post("/agent/respond", json={"query": "Hi"})
     assert_equal(
@@ -401,7 +406,7 @@ def test_every_llm_turn_uses_the_canonical_system_prompt() -> None:
 
 
 class StubTool(BaseTool):
-    """Minimal BaseTool stand-in: only `name` matters for group filtering."""
+    """Minimal BaseTool for tests. Only `name` matters for group filtering."""
 
     name: str
     description: str = "stub"
