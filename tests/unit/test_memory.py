@@ -12,7 +12,7 @@ from collections.abc import Sequence
 from math import sqrt
 from typing import Any, cast
 
-from langgraph.store.base import IndexConfig
+from langgraph.store.base import IndexConfig, SearchItem
 from langgraph.store.memory import InMemoryStore
 
 from cmugpt import memory
@@ -280,13 +280,9 @@ async def test_forget_preview_skips_ambiguous_requests() -> None:
     await memory.add_fact(store, "u1", "Allergic to shellfish")
 
     # Each request matches both facts equally, so forget would remove neither.
-    # The tool reports the ambiguity and does not ask to confirm a removal.
+    # The tool does not ask to confirm a removal.
     reply = await forget_tool.ainvoke({"facts": ["allergic", "allergic to"]})
-    assert_true(
-        "several remembered facts could match" in reply,
-        "the ambiguity is reported",
-    )
-    assert_true("This would remove" not in reply, "no removal is announced")
+    assert_equal(reply, "No matching memory found to forget.", "nothing is removable")
     assert_equal(len(await memory.list_facts(store, "u1")), 2, "nothing was deleted")
 
 
@@ -311,6 +307,54 @@ async def test_forget_preview_without_index() -> None:
     result = await forget_tool.ainvoke({"facts": requests, "confirmed": True})
     assert_true("Forgot: Prefers window seats" in result, "the clear match is removed")
     assert_equal(len(await memory.list_facts(store, "u1")), 2, "the others remain")
+
+
+class _FailingSearchStore(InMemoryStore):
+    """An indexed in-memory store whose next `failures` semantic searches raise."""
+
+    failures = 0
+
+    async def asearch(
+        self,
+        namespace_prefix: tuple[str, ...],
+        /,
+        *,
+        query: str | None = None,
+        filter: dict[str, Any] | None = None,  # noqa: A002 - matches BaseStore
+        limit: int = 10,
+        offset: int = 0,
+        refresh_ttl: bool | None = None,
+    ) -> list[SearchItem]:
+        if query and self.failures > 0:
+            self.failures -= 1
+            raise TimeoutError("embedding request timed out")
+        return await super().asearch(
+            namespace_prefix,
+            query=query,
+            filter=filter,
+            limit=limit,
+            offset=offset,
+            refresh_ttl=refresh_ttl,
+        )
+
+
+async def test_forget_preview_search_failure_deletes_nothing() -> None:
+    index = cast(
+        IndexConfig,
+        {"dims": _EMBED_DIMS, "embed": _fake_embed, "fields": ["text"]},
+    )
+    store = _FailingSearchStore(index=index)
+    tools = memory.build_memory_tools(store, "u1")
+    forget_tool = next(t for t in tools if t.name == memory.FORGET_TOOL)
+
+    await memory.add_fact(store, "u1", "Allergic to peanuts")
+    await memory.add_fact(store, "u1", "Prefers window seats")
+
+    # A failed search returns no matches, so the preview is empty.
+    # Searches succeed again afterward, but nothing is removed without confirmation.
+    store.failures = 2
+    await forget_tool.ainvoke({"facts": ["allergic to peanuts", "window seats"]})
+    assert_equal(len(await memory.list_facts(store, "u1")), 2, "nothing was deleted")
 
 
 async def test_memory_tools_write_to_namespace() -> None:
