@@ -31,6 +31,14 @@
           helpers,
           ...
         }:
+        let
+          # Python environment for both services.
+          # The two services differ only in their entry point.
+          service = helpers.buildPythonService {
+            src = ./.;
+            python = pkgs.python312;
+          };
+        in
         {
           scottylabs = {
             project.name = "cmugpt-agent";
@@ -61,14 +69,14 @@
           };
 
           services.agent = {
-            package = lib.addMetaAttrs { mainProgram = "cmugpt-agent"; } (
-              helpers.buildPythonService {
-                src = ./.;
-                python = pkgs.python312;
-              }
-            );
+            package = lib.addMetaAttrs { mainProgram = "cmugpt-agent"; } service;
             customDomain = "api.cmugpt-agent.scottylabs.org";
           };
+
+          # OpenAI relay for staging and preview deployments.
+          # Only the production instance forwards requests.
+          # See src/cmugpt/relay.py.
+          services.relay.package = lib.addMetaAttrs { mainProgram = "cmugpt-relay"; } service;
         };
     };
 }

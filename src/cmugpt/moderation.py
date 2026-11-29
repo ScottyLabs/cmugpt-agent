@@ -90,13 +90,16 @@ async def moderate_text(text: str) -> Verdict:
     Returns ALLOW if the API key is unset, the text is empty, or the request
     fails.
     """
-    api_key = get_settings().openai_api_key
+    settings = get_settings()
+    api_key = settings.openai_api_key
     if not api_key or not text.strip():
         return _ALLOW_VERDICT
+    base_url = settings.openai_base_url.rstrip("/")
+    url = f"{base_url}/moderations" if base_url else _MODERATION_URL
     try:
         async with httpx.AsyncClient(timeout=_TIMEOUT_SECONDS) as client:
             res = await client.post(
-                _MODERATION_URL,
+                url,
                 headers={"Authorization": f"Bearer {api_key}"},
                 json={"model": _MODERATION_MODEL, "input": text},
             )

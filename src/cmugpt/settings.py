@@ -26,7 +26,16 @@ class Settings(BaseSettings):
     mcp_server_url: str = ""
     # OpenAI key for memory embeddings (text-embedding-3-large) and moderation.
     # Without it, recall orders facts by recency and moderation is skipped.
+    # Staging and preview deployments set it to the relay token.
     openai_api_key: str = ""
+    # Base URL for embedding and moderation requests, or empty for OpenAI.
+    # Staging and preview deployments use the production relay.
+    openai_base_url: str = ""
+    # Token the relay uses to authenticate staging and preview deployments.
+    # Only the prod profile sets it.
+    openai_relay_token: str = ""
+    # Rate limit for forwarded requests, in requests per minute across all clients.
+    relay_requests_per_minute: int = 60
     # Bearer token the Surface sends with every request.
     # When empty, protected routes reject requests unless the opt-in below is set.
     agent_shared_secret: str = ""

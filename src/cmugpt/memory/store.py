@@ -61,9 +61,14 @@ def _embeddings() -> OpenAIEmbeddings | None:
     Without embeddings, the store lists facts in storage order instead of
     ranking them by similarity.
     """
-    if not get_settings().openai_api_key:
+    settings = get_settings()
+    if not settings.openai_api_key:
         return None
-    return OpenAIEmbeddings(model=_EMBED_MODEL, dimensions=_EMBED_DIMS)
+    return OpenAIEmbeddings(
+        model=_EMBED_MODEL,
+        dimensions=_EMBED_DIMS,
+        base_url=settings.openai_base_url or None,
+    )
 
 
 def _index_config() -> IndexConfig | None:
