@@ -58,7 +58,8 @@ cmugpt-agent/
 │   │   └── routes/
 │   │       ├── agent.py        #   /agent/respond, /agent/respond/stream, /agent/title
 │   │       ├── memory.py       #   /memory/*
-│   │       └── health.py       #   /api/health
+│   │       ├── health.py       #   /api/health
+│   │       └── preview.py      #   / on pull request previews
 │   │
 │   ├── settings.py             # Environment variables
 │   ├── schema.py               # Request and response models
@@ -69,6 +70,7 @@ cmugpt-agent/
 │   ├── mcp_tools.py            # MCP tool discovery and group filtering
 │   ├── guards.py               # Deterministic output checks
 │   ├── moderation.py           # OpenAI moderation for input and output
+│   ├── relay.py                # OpenAI relay for staging and preview deployments
 │   ├── token_limits.py         # Per-user daily token budget (SQLite)
 │   ├── title.py                # Chat title generation
 │   │
@@ -183,15 +185,20 @@ The service is configured through environment variables, which `settings.py` loa
 | Variable | Purpose |
 | -- | -- |
 | `OPENROUTER_API_KEY` | OpenRouter key for chat, memory extraction, and chat titles. Required to answer requests |
-| `OPENAI_API_KEY` | OpenAI key for memory embeddings and moderation. If unset, recall orders facts by recency and moderation is skipped |
+| `OPENAI_API_KEY` | OpenAI key for memory embeddings and moderation. If unset, recall orders facts by recency and moderation is skipped. Staging and preview deployments store the relay token here instead |
+| `OPENAI_BASE_URL` | Base URL for embedding and moderation requests. If unset, requests go directly to OpenAI. The `staging` and `preview` profiles set it to the production relay |
+| `OPENAI_RELAY_TOKEN` | Token that staging and preview deployments use to authenticate with the relay. Only the `prod` profile sets it. If unset, the relay forwards no requests |
+| `RELAY_REQUESTS_PER_MINUTE` | Requests the relay forwards per minute, across all clients. Default `60`. Deployments use the default, because `secretspec.toml` does not declare it |
 | `DATABASE_URL` | PostgreSQL connection string. If unset, memory is stored in RAM and cleared when the service restarts |
 | `MCP_SERVER_URL` | Base URL of the CMU MCP server, including the `/mcp` path. Required for campus data. If unset, the agent answers without campus tools |
 | `AGENT_SHARED_SECRET` | Bearer token the Surface sends with every request. If unset, `/agent/*` and `/memory/*` return HTTP 503 |
 | `AGENT_ALLOW_UNAUTHENTICATED` | Set to `1` to accept requests without `AGENT_SHARED_SECRET`. For local development only. The service does not start in production with this set |
 | `ALLOWED_MODELS` | Comma-separated OpenRouter models a request may name. Other models are rejected with HTTP 400. Defaults to the Surface's model list and must be updated with it |
-| `AGENT_ENV` | Set to `production` to require `DATABASE_URL` and an `AGENT_SHARED_SECRET` of at least 32 characters at startup. The `prod` profile of `secretspec.toml` sets it |
+| `AGENT_ENV` | Set to `production` to require `DATABASE_URL` and an `AGENT_SHARED_SECRET` of at least 32 characters at startup. The `prod`, `staging`, and `preview` profiles of `secretspec.toml` set it |
 | `ALLOWED_ORIGINS` | Comma-separated browser origins allowed by CORS. Default `https://cmugpt.com` |
 | `PORT` | Listening port. Default `5055` |
+| `APP_URL` | Public URL of the deployment. Kennel sets it, and pull request previews use it to build their link to Surface staging |
+| `COMMIT_HASH` | Commit of the deployed build. Kennel sets it, and `/api/health` reports it |
 | `TITLE_MODEL` | Model for chat titles. Default `qwen/qwen3.7-flash` |
 | `MEMORY_EXTRACTION_MODEL` | Model for background fact extraction. Default `qwen/qwen3.7-flash` |
 | `TOKEN_USAGE_DB` | SQLite file for daily token usage. Default `/tmp/cmugpt_token_usage.sqlite3` |
@@ -234,14 +241,14 @@ curl -s localhost:5055/api/health
 ```
 
 ```json
-{"status":"ok","memory":{"backend":"postgres","initialized":true,"semantic_search":true,"embedding_model":"text-embedding-3-large","ready":true}}
+{"status":"ok","commit":null,"memory":{"backend":"postgres","initialized":true,"semantic_search":true,"embedding_model":"text-embedding-3-large","ready":true}}
 ```
 
-`backend` is `in-memory` when `DATABASE_URL` is unset, and `semantic_search` is `false` when `OPENAI_API_KEY` is unset. If the memory store cannot be queried, the endpoint returns HTTP 503 with `"status": "degraded"`.
+`commit` is the deployed commit, or `null` when `COMMIT_HASH` is unset, as in local development. `backend` is `in-memory` when `DATABASE_URL` is unset, and `semantic_search` is `false` when `OPENAI_API_KEY` is unset. If the memory store cannot be queried, the endpoint returns HTTP 503 with `"status": "degraded"`.
 
 ## API
 
-Every route except `/api/health` requires an `Authorization: Bearer <secret>` header that matches `AGENT_SHARED_SECRET`. If no secret is configured, these routes return HTTP 503 unless `AGENT_ALLOW_UNAUTHENTICATED=1` is set for local development. Staging and preview deployments therefore need a secret as well.
+Every route except `/` and `/api/health` requires an `Authorization: Bearer <secret>` header that matches `AGENT_SHARED_SECRET`. If no secret is configured, these routes return HTTP 503 unless `AGENT_ALLOW_UNAUTHENTICATED=1` is set for local development. Staging and preview deployments therefore need a secret as well.
 
 | Route | Description |
 | -- | -- |
@@ -251,7 +258,8 @@ Every route except `/api/health` requires an `Authorization: Bearer <secret>` he
 | `GET /memory/{user_id}` | Lists a user's stored facts, with search and paging |
 | `DELETE /memory/{user_id}/items/{kind}/{item_id}` | Deletes a stored fact |
 | `DELETE /memory/{user_id}` | Deletes all of a user's stored facts |
-| `GET /api/health` | Reports service status and the active memory backend |
+| `GET /api/health` | Reports service status, the deployed commit, and the active memory backend |
+| `GET /` | On a pull request preview, redirects to Surface staging with the preview's agent selected. Returns HTTP 404 on other deployments |
 
 The dev shell exports the development secret as `AGENT_SHARED_SECRET`. To send a question from the dev shell:
 
@@ -309,7 +317,7 @@ prek run --all-files
 
 ## Deployment
 
-[Kennel](https://docs.kennel.scottylabs.org/guides/deploying/) deploys the `agent` package defined in `flake.nix`. `main`, `staging`, and every open pull request each get their own deployment, which reads its secrets from the corresponding profile in `secretspec.toml`.
+[Kennel](https://docs.kennel.scottylabs.org/guides/deploying/) deploys the `agent` and `relay` services defined in `flake.nix`. `main`, `staging`, and every open pull request each get their own deployment of both services, which reads its secrets from the corresponding profile in `secretspec.toml`.
 
 | Source | Environment | Profile | URL |
 | -- | -- | -- | -- |
@@ -317,9 +325,19 @@ prek run --all-files
 | `staging` | Staging | `staging` | <https://cmugpt-agent-agent-staging.scottylabs.net> |
 | Pull request | Preview | `preview` | `https://cmugpt-agent-agent-pr-<number>.scottylabs.net` |
 
-Production is also available at its default Kennel URL, <https://cmugpt-agent-agent-main.scottylabs.net>. The `prod` profile sets `AGENT_ENV=production`, so the service does not start without `DATABASE_URL` and an `AGENT_SHARED_SECRET` of at least 32 characters.
+Production is also available at its default Kennel URL, <https://cmugpt-agent-agent-main.scottylabs.net>. The `prod`, `staging`, and `preview` profiles set `AGENT_ENV=production`, so these deployments do not start without `DATABASE_URL` and an `AGENT_SHARED_SECRET` of at least 32 characters.
+
+Each preview's root URL opens Surface staging with the preview's agent selected, so a pull request can be tested in the web app. [Testing in the web app](CONTRIBUTING.md#testing-in-the-web-app) describes the steps.
 
 Changes reach production when a maintainer releases `staging` to `main`. The release process is described in the [Releases](CONTRIBUTING.md#releases) section of the contributor guide.
+
+### OpenAI relay
+
+Only the production deployment stores the OpenAI API key. Staging and preview deployments send their embedding and moderation requests to the production relay at <https://cmugpt-agent-relay-main.scottylabs.net>, and they authenticate with the relay token stored as `OPENAI_API_KEY` in their profiles. The relay forwards each accepted request to OpenAI with the production API key.
+
+The relay accepts only `text-embedding-3-large` and `omni-moderation-latest`. Across all clients, it forwards up to 60 requests and 256 KiB of embedding requests per minute, and it rejects embedding requests larger than 128 KiB. The relay instances in staging and previews do not forward requests, and `/api/health` on each relay reports whether it forwards.
+
+To rotate the relay token, store the same new value as `OPENAI_RELAY_TOKEN` in `prod` and as `OPENAI_API_KEY` in `staging` and `preview`.
 
 ## Contributing
 

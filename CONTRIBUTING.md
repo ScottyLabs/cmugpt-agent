@@ -194,6 +194,16 @@ Editor and agent state directories (`.cursor`, `.aider*`, `.continue`, `.copilot
 
 CI runs the hooks and the unit tests, and Kennel deploys the branch as a [preview](https://docs.kennel.scottylabs.org/guides/previews/). If a check fails, the CI log shows the failing line. Push a fix to run the checks again.
 
+### Testing in the web app
+
+Kennel's comment on the pull request links to your preview's agent. Opening that link switches Surface staging to your agent, so you can test the change in the web app:
+
+1. Sign in at <https://cmugpt-surface-web-staging.scottylabs.net>.
+1. Open the agent link from Kennel's comment in the same browser. It redirects to Surface staging, which shows a banner with the pull request number and commit. If Surface reports that the preview is not running, wait for the deployment to finish and open the link again.
+1. Send messages as usual. To switch back to the staging agent, click "Use the staging agent" in the banner.
+
+The selection applies only to your browser and expires after 12 hours. Chats are stored by Surface staging, so the staging agent and your preview share them. Memory is stored by each agent, and your preview starts with an empty memory. Kennel removes the preview when the pull request is merged or closed, and the link then stops working.
+
 ### Review
 
 Another team member reviews each pull request. Reviewers check that the change matches its summary, that the logic is sound, and that the code is clear. They also check test coverage, documentation, and whether the diff contains sensitive information. If your pull request has not been reviewed within a week, ask in Slack.
