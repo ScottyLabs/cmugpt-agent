@@ -1,22 +1,19 @@
-"""Unit tests for map inference in cmugpt.maps.inference.
+"""Unit tests for map selection and map intent in cmugpt.maps.inference.
 
-The tests need no model, MCP server, or network. Each case pairs a query with
-the map it should produce, or with no map. The no-map cases check that a
-building mentioned in passing does not attach one.
+The tests need no model, MCP server, or network. The map tests check that a
+response gets a map only from a valid maps_show_map call. The intent tests
+check which queries the graph buffers, and that a building mentioned in passing
+does not count as map intent.
 """
 
 from typing import Any
 
-from cmugpt.maps.inference import _infer_cmu_maps, query_has_map_intent
+from cmugpt.maps.inference import _requested_cmu_maps, query_has_map_intent
 
 
-def _messages(query: str) -> list[dict[str, Any]]:
-    return [{"role": "user", "content": query}]
-
-
-def _summary(query: str, tool_invocations: list[dict[str, Any]] | None = None) -> str:
-    """Summarize the inferred map as `none`, `@CODE`, or `SRC->DEST`."""
-    maps = _infer_cmu_maps(_messages(query), tool_invocations or [])
+def _summary(tool_invocations: list[dict[str, Any]]) -> str:
+    """Summarize the requested map as `none`, `@CODE`, or `SRC->DEST`."""
+    maps = _requested_cmu_maps(tool_invocations)
     if not maps.url:
         return "none"
     if maps.mode == "directions":
@@ -24,87 +21,11 @@ def _summary(query: str, tool_invocations: list[dict[str, Any]] | None = None) -
     return f"@{maps.target}"
 
 
-def assert_case(query: str, expected: str, **kwargs: Any) -> None:
-    """Assert that the query produces the expected map summary."""
-    actual = _summary(query, **kwargs)
+def assert_map(tool_invocations: list[dict[str, Any]], expected: str) -> None:
+    """Assert that the tool calls produce the expected map summary."""
+    actual = _summary(tool_invocations)
     if actual != expected:
-        raise AssertionError(f"{query!r}: expected {expected}, got {actual}")
-
-
-DIRECTIONS_CASES = [
-    ("How do I get from Mudge House to Stever House?", "MUD->STE"),
-    ("how do i get from mudge to stever", "MUD->STE"),
-    ("directions from gates to the uc", "GHC->CUC"),
-    ("How do I get to Tepper from Morewood Gardens?", "MOR->TEP"),
-    ("route between Porter Hall and Hamburg Hall", "PH->HBH"),
-    ("walk from GHC to WEH", "GHC->WEH"),
-    # The origin is the speaker's position rather than a "from" phrase.
-    ("I'm at Gates, how do I get to Baker?", "GHC->BH"),
-    # A distance question still yields the route between its endpoints.
-    ("how far is Gates from Donner?", "DON->GHC"),
-]
-
-LOCATION_CASES = [
-    ("Where is Gates?", "@GHC"),
-    ("where's baker hall", "@BH"),
-    # "wheres" without an apostrophe.
-    ("wheres hunt library", "@HL"),
-    ("Take me to Scaife Hall", "@SH"),
-    ("can you show me where Posner Hall is", "@POS"),
-    ("Where is Warner Hall? I need to pay my bill", "@WH"),
-    # Both words also appear in MMA's name, so only a curated alias resolves this.
-    ("Where is Margaret Morrison?", "@MM"),
-    ("maggie mo", "@MM"),
-    # A named interior maps to the building that contains it.
-    ("Where is Sorrells Library?", "@WEH"),
-    # Room data requires authentication, so the map shows the building.
-    ("Where is GHC 4301?", "@GHC"),
-    # A message that is only a location needs no location phrase.
-    ("newell simon hall", "@NSH"),
-    ("Wean 5310", "@WEH"),
-]
-
-# Queries that should not produce a map.
-# They lack location intent, name an off-campus place, or mention a building in passing.
-ABSTAIN_CASES = [
-    "Is La Prima open?",
-    "What time does the UC gym close?",
-    "how do i get to giant eagle from campus",
-    "show me my grades",
-    "how far along is course registration?",
-    "what classes are in Gates this semester",
-    "thanks!",
-]
-
-
-def test_directions() -> None:
-    for query, expected in DIRECTIONS_CASES:
-        assert_case(query, expected)
-
-
-def test_locations() -> None:
-    for query, expected in LOCATION_CASES:
-        assert_case(query, expected)
-
-
-def test_abstentions() -> None:
-    for query in ABSTAIN_CASES:
-        assert_case(query, "none")
-
-
-def test_tool_invocations_win_over_query_text() -> None:
-    # Building codes from a routing tool call take priority over the query text.
-    calls = [
-        {
-            "name": "maps_get_path",
-            "arguments": {"start_id": "TEP", "end_id": "MM"},
-        }
-    ]
-    assert_case(
-        "How do I get from the business school to Maggie Mo?",
-        "TEP->MM",
-        tool_invocations=calls,
-    )
+        raise AssertionError(f"{tool_invocations!r}: expected {expected}, got {actual}")
 
 
 def _show_map_call(destination: Any, origin: Any = None) -> dict[str, Any]:
@@ -115,63 +36,51 @@ def _show_map_call(destination: Any, origin: Any = None) -> dict[str, Any]:
     return {"name": "maps_show_map", "arguments": args, "result": "Map attached."}
 
 
+def test_no_show_map_call_means_no_map() -> None:
+    assert_map([], "none")
+    # Routing and lookup calls name buildings, but only maps_show_map attaches a map.
+    routing = {
+        "name": "maps_get_path",
+        "arguments": {"start_id": "TEP", "end_id": "MM"},
+    }
+    lookup = {
+        "name": "maps_search_buildings",
+        "arguments": {"query": "baker"},
+        "result": "Baker Hall (BH)",
+    }
+    assert_map([routing], "none")
+    assert_map([lookup], "none")
+
+
 def test_show_map_decides_location() -> None:
-    # The model's map call is used even when the query matches no location pattern.
-    assert_case(
-        "any coffee around maggie mo?",
-        "@MM",
-        tool_invocations=[_show_map_call("MM")],
-    )
+    assert_map([_show_map_call("MM")], "@MM")
 
 
 def test_show_map_decides_directions() -> None:
-    # The patterns cannot parse this phrasing, so the model's call decides the route.
-    assert_case(
-        "im at mudge rn, whats the fastest way to my 9am in wean",
-        "MUD->WEH",
-        tool_invocations=[_show_map_call("WEH", origin="MUD")],
-    )
+    assert_map([_show_map_call("WEH", origin="MUD")], "MUD->WEH")
 
 
 def test_show_map_same_origin_and_destination_is_location() -> None:
-    assert_case(
-        "where is gates",
-        "@GHC",
-        tool_invocations=[_show_map_call("GHC", origin="GHC")],
-    )
+    assert_map([_show_map_call("GHC", origin="GHC")], "@GHC")
 
 
-def test_show_map_invalid_codes_fall_back() -> None:
-    # An unknown destination falls back to pattern inference from the query.
-    assert_case(
-        "Where is Gates?",
-        "@GHC",
-        tool_invocations=[_show_map_call("ZZZ")],
-    )
+def test_show_map_invalid_codes() -> None:
+    # A call with an unknown destination attaches no map.
+    assert_map([_show_map_call("ZZZ")], "none")
     # An unknown origin produces a location map instead of a route.
-    assert_case(
-        "Where is Gates?",
-        "@GHC",
-        tool_invocations=[_show_map_call("GHC", origin="ZZZ")],
-    )
+    assert_map([_show_map_call("GHC", origin="ZZZ")], "@GHC")
     # Arguments of the wrong type are ignored.
-    assert_case(
-        "Where is Gates?",
-        "@GHC",
-        tool_invocations=[_show_map_call(None), _show_map_call(123)],
-    )
+    assert_map([_show_map_call(None), _show_map_call(123)], "none")
 
 
 def test_show_map_last_call_wins() -> None:
     # When the model calls the tool twice, the last call is used.
-    assert_case(
-        "show my route",
-        "MUD->STE",
-        tool_invocations=[
-            _show_map_call("MM"),
-            _show_map_call("STE", origin="MUD"),
-        ],
-    )
+    assert_map([_show_map_call("MM"), _show_map_call("STE", origin="MUD")], "MUD->STE")
+
+
+def test_show_map_last_valid_call_wins() -> None:
+    # An invalid call after a valid one does not remove the map.
+    assert_map([_show_map_call("MM"), _show_map_call("ZZZ")], "@MM")
 
 
 def test_show_map_outranks_routing_tool_ids() -> None:
@@ -181,7 +90,7 @@ def test_show_map_outranks_routing_tool_ids() -> None:
         {"name": "maps_get_path", "arguments": {"start_id": "TEP", "end_id": "MM"}},
         _show_map_call("GHC", origin="MUD"),
     ]
-    assert_case("walk me over", "MUD->GHC", tool_invocations=calls)
+    assert_map(calls, "MUD->GHC")
 
 
 def test_show_map_tool_schema_matches_catalog() -> None:
@@ -201,12 +110,62 @@ def test_show_map_tool_schema_matches_catalog() -> None:
         raise AssertionError(f"unexpected tool result {result!r}")
 
 
-def test_map_intent_matches_inference() -> None:
-    # query_has_map_intent decides whether an answer is buffered.
-    # It must agree with inference on every case.
-    for query, _ in DIRECTIONS_CASES + LOCATION_CASES:
+# Queries that ask for a route between two buildings.
+DIRECTIONS_QUERIES = [
+    "How do I get from Mudge House to Stever House?",
+    "how do i get from mudge to stever",
+    "directions from gates to the uc",
+    "How do I get to Tepper from Morewood Gardens?",
+    "route between Porter Hall and Hamburg Hall",
+    "walk from GHC to WEH",
+    # The origin is the speaker's position rather than a "from" phrase.
+    "I'm at Gates, how do I get to Baker?",
+    # A distance question names both endpoints of a route.
+    "how far is Gates from Donner?",
+]
+
+# Queries that ask where one building is.
+LOCATION_QUERIES = [
+    "Where is Gates?",
+    "where's baker hall",
+    # "wheres" without an apostrophe.
+    "wheres hunt library",
+    "Take me to Scaife Hall",
+    "can you show me where Posner Hall is",
+    "Where is Warner Hall? I need to pay my bill",
+    # Both words also appear in MMA's name, so only a curated alias resolves this.
+    "Where is Margaret Morrison?",
+    "maggie mo",
+    # A named interior counts as its building.
+    "Where is Sorrells Library?",
+    # A room number after a building code still names the building.
+    "Where is GHC 4301?",
+    # A message that is only a location needs no location phrase.
+    "newell simon hall",
+    "Wean 5310",
+]
+
+# Queries without map intent.
+# They lack location intent, name an off-campus place, or mention a building in passing.
+ABSTAIN_QUERIES = [
+    "Is La Prima open?",
+    "What time does the UC gym close?",
+    "how do i get to giant eagle from campus",
+    "show me my grades",
+    "how far along is course registration?",
+    "what classes are in Gates this semester",
+    "thanks!",
+]
+
+
+def test_map_intent_for_directions_and_locations() -> None:
+    # query_has_map_intent decides whether the graph buffers an answer.
+    for query in DIRECTIONS_QUERIES + LOCATION_QUERIES:
         if not query_has_map_intent(query):
-            raise AssertionError(f"{query!r}: inference maps, intent says no")
-    for query in ABSTAIN_CASES:
+            raise AssertionError(f"{query!r}: expected map intent")
+
+
+def test_no_map_intent() -> None:
+    for query in ABSTAIN_QUERIES:
         if query_has_map_intent(query):
-            raise AssertionError(f"{query!r}: intent says yes, inference abstains")
+            raise AssertionError(f"{query!r}: expected no map intent")

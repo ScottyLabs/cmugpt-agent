@@ -527,10 +527,9 @@ async def _postprocess_node(state: AgentState, writer: StreamWriter) -> dict[str
     )
 
     # Attach the map the model requested, unless maps are disabled.
-    # The guard uses the model's map decision and skips pattern-based inference.
     # The map tool is bound whenever maps are enabled.
     if "maps" not in normalize_disabled_groups(state.get("disabled_tools")):
-        parsed = _apply_cmu_maps_guard(parsed, msgs, invocations, model_decides=True)
+        parsed = _apply_cmu_maps_guard(parsed, invocations)
     parsed = apply_tool_transparency_guard(parsed, msgs, services)
 
     # Run the output guard last so it also scans text added by the guards above.

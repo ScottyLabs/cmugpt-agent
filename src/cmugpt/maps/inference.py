@@ -2,19 +2,17 @@
 
 The model requests a map by calling maps_show_map (maps/tool.py). This module
 validates the requested building codes against the catalog and builds the map
-URL. It can also infer a map from the query text with pattern matching, for
-callers that do not bind the map tool. The graph binds the tool whenever maps
-are enabled, so it uses only the model's request.
+URL. A response has a map only when the model requests one.
 
-The module also repairs answers that claim a lookup failed when a map is
-attached.
+The module also recognizes queries that name a building or a route, so that
+the graph can buffer those answers. It repairs answers that claim a lookup
+failed when a map is attached.
 """
 
 import re
 from typing import Any
 from urllib.parse import quote
 
-from ..guards import latest_user_text
 from ..schema import AgentResponse, CmuMaps
 from .buildings import (
     KNOWN_CMU_LOCATIONS,
@@ -40,9 +38,6 @@ CMU_MAPS_QUERY_RE = re.compile(
 # Match building codes such as GHC.
 # The alias and code tables come from maps/buildings.py.
 LOCATION_ID_RE = re.compile(r"\b[A-Z][A-Z0-9]{1,4}\b")
-PAREN_LOCATION_RE = re.compile(
-    r"(?P<label>[A-Z][A-Za-z0-9 '&.-]{1,80})\s*\((?P<id>[A-Z0-9]{2,5})\)"
-)
 
 # Patterns for claims that a lookup or routing tool failed.
 # The model may report a routing failure even when a valid map is attached.
@@ -129,17 +124,6 @@ def _location_from_text(text: str | None) -> tuple[str, str | None] | None:
         if loc and loc[0] in LOCATION_ID_TO_LABEL:
             return loc
     return None
-
-
-def _location_from_tool_result(result: str | None) -> tuple[str, str | None] | None:
-    """Find a building in a tool result, preferring the "Name (CODE)" form."""
-    if not isinstance(result, str):
-        return None
-    for match in PAREN_LOCATION_RE.finditer(result):
-        loc = _location_from_id(match.group("id"))
-        if loc:
-            return loc[0], match.group("label").strip()
-    return _location_from_text(result)
 
 
 def _direction_locations_from_query(
@@ -333,71 +317,18 @@ def _maps_from_show_map(call: dict[str, Any]) -> CmuMaps | None:
     return _maps_payload_for_location(dest)
 
 
-def _infer_cmu_maps(
-    messages: list[dict[str, Any]],
-    tool_invocations: list[dict[str, Any]],
-    *,
-    model_decides: bool = False,
-) -> CmuMaps:
-    """Return the map for this turn, or an empty payload.
+def _requested_cmu_maps(tool_invocations: list[dict[str, Any]]) -> CmuMaps:
+    """Return the map that the model requested for this turn, or an empty payload.
 
-    A valid maps_show_map call takes priority, and the most recent one is used.
-    When `model_decides` is set, the absence of such a call means no map.
-    Otherwise the map is inferred from routing tool arguments, the query text,
-    and building lookup results, in that order.
+    The most recent valid maps_show_map call is used. A turn without such a
+    call has no map.
     """
-    # Use the model's most recent maps_show_map call when one is valid.
-    for call in reversed(tool_invocations):
-        decided = _maps_from_show_map(call)
-        if decided:
-            return decided
-
-    # If the map tool was bound and the model did not call it, attach no map.
+    # The query text is not searched for a building.
     # Pattern matching alone would, for example, treat "hi" as a building code.
-    if model_decides:
-        return CmuMaps()
-
-    query = latest_user_text(messages)
-    if not query:
-        return CmuMaps()
-    # Without a location phrase, accept only a message that is a bare location.
-    if not CMU_MAPS_QUERY_RE.search(query):
-        bare = _bare_location_query(query)
-        return _maps_payload_for_location(bare) if bare else CmuMaps()
-
-    # Resolve the map from the remaining sources in priority order.
-    # Route from routing tool arguments.
-    for call in tool_invocations:
-        name = call.get("name")
-        args = _tool_arguments(call)
-        if name in {"maps_get_path", "maps_distance_between"}:
-            src = _location_from_id(args.get("start_id"))
-            dest = _location_from_id(args.get("end_id"))
-            if src and dest:
-                return _maps_payload_for_directions(src, dest)
-
-    # Route from the query text.
-    query_direction = _direction_locations_from_query(query)
-    if query_direction:
-        src, dest = query_direction
-        return _maps_payload_for_directions(src, dest)
-
-    # Building from lookup tool results.
-    for call in tool_invocations:
-        name = call.get("name")
-        if name not in {"maps_search_buildings", "maps_list_possible_locations"}:
-            continue
-        args = _tool_arguments(call)
-        target = _location_from_tool_result(call.get("result")) or _location_from_text(
-            args.get("query")
-        )
-        if target:
-            return _maps_payload_for_location(target)
-
-    # Location from the query text.
-    target = _target_location_from_query(query)
-    if target:
-        return _maps_payload_for_location(target)
+    for call in reversed(tool_invocations):
+        requested = _maps_from_show_map(call)
+        if requested:
+            return requested
     return CmuMaps()
 
 
@@ -516,22 +447,20 @@ def _repair_false_map_failure(text: str, cmu_maps: CmuMaps) -> str:
 
 def _apply_cmu_maps_guard(
     parsed: AgentResponse,
-    messages: list[dict[str, Any]],
     tool_invocations: list[dict[str, Any]],
-    *,
-    model_decides: bool = False,
 ) -> AgentResponse:
-    """Attach the validated map to the response and repair contradictory text.
+    """Attach the requested map to the response and repair contradictory text.
 
-    If no map applies, an invalid map URL on the response is cleared.
+    If the model requested no valid map, an invalid map URL on the response is
+    cleared.
     """
-    inferred = _infer_cmu_maps(messages, tool_invocations, model_decides=model_decides)
-    if inferred.url:
-        parsed.cmu_maps = inferred
+    requested = _requested_cmu_maps(tool_invocations)
+    if requested.url:
+        parsed.cmu_maps = requested
         # Rewrite text that claims the lookup failed while a map is attached.
         if MAP_FAILURE_CLAIM_RE.search(parsed.response_text or ""):
             parsed.response_text = _repair_false_map_failure(
-                parsed.response_text or "", inferred
+                parsed.response_text or "", requested
             )
     elif not _is_valid_cmu_maps_url(parsed.cmu_maps.url):
         parsed.cmu_maps = CmuMaps()

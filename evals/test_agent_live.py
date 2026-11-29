@@ -18,7 +18,11 @@ from dataclasses import dataclass
 import pytest
 
 from cmugpt.graph import run_agent
-from cmugpt.maps.inference import _cmu_maps_success_text, _infer_cmu_maps
+from cmugpt.maps.inference import (
+    _cmu_maps_success_text,
+    _requested_cmu_maps,
+    query_has_map_intent,
+)
 from cmugpt.schema import AgentResponse, UserInput
 
 STALL_PHRASES = [
@@ -313,20 +317,31 @@ async def test_cmu_maps_route_aliases(stats: Recorder) -> None:
     for idx, query in enumerate(cases, start=1):
         label = f"T8.{idx}"
         print_query(label, query)
-        cmu_maps = _infer_cmu_maps([{"role": "user", "content": query}], [])
+        # The graph buffers the answer to a query with map intent.
+        stats.record(
+            f"[{label}] recognizes map intent",
+            query_has_map_intent(query),
+            detail=f"query={query!r}",
+        )
+        # Build the map from the tool call the model is expected to make.
+        show_map = {
+            "name": "maps_show_map",
+            "arguments": {"destination": "GHC", "origin": "CUC"},
+        }
+        cmu_maps = _requested_cmu_maps([show_map])
         print(f"cmu_maps: {cmu_maps.model_dump()}")
         stats.record(
-            f"[{label}] infers directions mode",
+            f"[{label}] builds directions mode",
             cmu_maps.mode == "directions",
             detail=f"mode={cmu_maps.mode}",
         )
         stats.record(
-            f"[{label}] infers CUC source",
+            f"[{label}] uses CUC as the source",
             cmu_maps.src == "CUC",
             detail=f"src={cmu_maps.src}",
         )
         stats.record(
-            f"[{label}] infers GHC destination",
+            f"[{label}] uses GHC as the destination",
             cmu_maps.dest == "GHC",
             detail=f"dest={cmu_maps.dest}",
         )
