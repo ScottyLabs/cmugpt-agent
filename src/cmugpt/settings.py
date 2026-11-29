@@ -58,6 +58,10 @@ class Settings(BaseSettings):
     # SQLite file that stores per-user daily token usage.
     token_usage_db: str = "/tmp/cmugpt_token_usage.sqlite3"
     port: int = 5055
+    # Public URL of this deployment. Kennel sets APP_URL in every deployment.
+    app_url: str = ""
+    # Commit of the deployed build. Kennel sets COMMIT_HASH in every deployment.
+    commit_hash: str = ""
     # Set to "production" or "prod" to enforce the production startup checks.
     # They require DATABASE_URL and a shared secret of at least 32 characters.
     # The prod profile in secretspec.toml sets it.

@@ -7,6 +7,7 @@ from fastapi import APIRouter
 from fastapi.responses import JSONResponse
 
 from cmugpt.memory import store_is_ready, store_status
+from cmugpt.settings import get_settings
 
 router = APIRouter()
 
@@ -17,7 +18,7 @@ _ready_cache: tuple[float, bool] | None = None
 
 @router.get("/api/health")
 async def health() -> JSONResponse:
-    """Report service status and the active memory backend."""
+    """Report service status, the deployed commit, and the active memory backend."""
     # Cache the readiness result briefly to limit database queries.
     # The check queries the memory store, and this endpoint is unauthenticated.
     global _ready_cache
@@ -29,6 +30,10 @@ async def health() -> JSONResponse:
         _ready_cache = (now, ready)
     memory = {**store_status(), "ready": ready}
     return JSONResponse(
-        content={"status": "ok" if ready else "degraded", "memory": memory},
+        content={
+            "status": "ok" if ready else "degraded",
+            "commit": get_settings().commit_hash or None,
+            "memory": memory,
+        },
         status_code=HTTPStatus.OK if ready else HTTPStatus.SERVICE_UNAVAILABLE,
     )

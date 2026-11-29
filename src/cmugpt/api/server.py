@@ -13,7 +13,7 @@ from cmugpt.graph import drain_background_tasks
 from cmugpt.memory import close_store, setup_store
 from cmugpt.settings import get_settings
 
-from .routes import agent, health, memory
+from .routes import agent, health, memory, preview
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +107,7 @@ async def _http_exception_handler(_: Request, exc: HTTPException) -> JSONRespons
 app.include_router(health.router)
 app.include_router(agent.router)
 app.include_router(memory.router)
+app.include_router(preview.router)
 
 
 def main() -> None:
