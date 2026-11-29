@@ -225,6 +225,94 @@ async def test_forget_asks_when_ambiguous() -> None:
     assert_true("shellfish" in remaining[0]["text"], "the other fact survives")
 
 
+async def test_forget_preview_lists_exactly_what_is_removed() -> None:
+    store = _indexed_store()
+    tools = memory.build_memory_tools(store, "u1")
+    forget_tool = next(t for t in tools if t.name == memory.FORGET_TOOL)
+
+    await memory.add_fact(store, "u1", "Allergic to peanuts")
+    await memory.add_fact(store, "u1", "Allergic to shellfish")
+    await memory.add_fact(store, "u1", "Prefers window seats")
+
+    # The shellfish fact resembles the first request, but it is not the best match.
+    # The preview must name only the facts that the confirmed call removes.
+    requests = ["allergic to peanuts", "prefers window seats"]
+    preview = await forget_tool.ainvoke({"facts": requests})
+    assert_true("Nothing was forgotten yet" in preview, "multi-delete asks first")
+    assert_true(
+        "peanuts" in preview and "window seats" in preview,
+        "the preview names both targets",
+    )
+    assert_true("shellfish" not in preview, "the preview omits a fact that stays")
+
+    await forget_tool.ainvoke({"facts": requests, "confirmed": True})
+    remaining = [fact["text"] for fact in await memory.list_facts(store, "u1")]
+    assert_equal(remaining, ["Allergic to shellfish"], "only previewed facts are gone")
+
+
+async def test_forget_preview_follows_earlier_removals() -> None:
+    store = _indexed_store()
+    tools = memory.build_memory_tools(store, "u1")
+    forget_tool = next(t for t in tools if t.name == memory.FORGET_TOOL)
+
+    await memory.add_fact(store, "u1", "Allergic to peanuts")
+    await memory.add_fact(store, "u1", "Allergic to shellfish")
+
+    # The first request removes the peanut fact.
+    # The second request then matches only the shellfish fact, so both are removed.
+    requests = ["allergic to peanuts", "allergic peanuts"]
+    preview = await forget_tool.ainvoke({"facts": requests})
+    assert_true(
+        "peanuts" in preview and "shellfish" in preview,
+        "the preview names every fact that the confirmed call removes",
+    )
+
+    await forget_tool.ainvoke({"facts": requests, "confirmed": True})
+    assert_equal(await memory.list_facts(store, "u1"), [], "both facts are gone")
+
+
+async def test_forget_preview_skips_ambiguous_requests() -> None:
+    store = _indexed_store()
+    tools = memory.build_memory_tools(store, "u1")
+    forget_tool = next(t for t in tools if t.name == memory.FORGET_TOOL)
+
+    await memory.add_fact(store, "u1", "Allergic to peanuts")
+    await memory.add_fact(store, "u1", "Allergic to shellfish")
+
+    # Each request matches both facts equally, so forget would remove neither.
+    # The tool reports the ambiguity and does not ask to confirm a removal.
+    reply = await forget_tool.ainvoke({"facts": ["allergic", "allergic to"]})
+    assert_true(
+        "several remembered facts could match" in reply,
+        "the ambiguity is reported",
+    )
+    assert_true("This would remove" not in reply, "no removal is announced")
+    assert_equal(len(await memory.list_facts(store, "u1")), 2, "nothing was deleted")
+
+
+async def test_forget_preview_without_index() -> None:
+    store = InMemoryStore()  # No embeddings, so forget uses keyword overlap.
+    tools = memory.build_memory_tools(store, "u1")
+    forget_tool = next(t for t in tools if t.name == memory.FORGET_TOOL)
+
+    await memory.add_fact(store, "u1", "Allergic to peanuts")
+    await memory.add_fact(store, "u1", "Allergic to shellfish")
+    await memory.add_fact(store, "u1", "Prefers window seats")
+
+    # The first request is ambiguous, so only the second request removes a fact.
+    requests = ["allergic", "window seats"]
+    preview = await forget_tool.ainvoke({"facts": requests})
+    assert_true("window seats" in preview, "the preview names the clear match")
+    assert_true(
+        "peanuts" not in preview and "shellfish" not in preview,
+        "the preview omits the ambiguous matches",
+    )
+
+    result = await forget_tool.ainvoke({"facts": requests, "confirmed": True})
+    assert_true("Forgot: Prefers window seats" in result, "the clear match is removed")
+    assert_equal(len(await memory.list_facts(store, "u1")), 2, "the others remain")
+
+
 async def test_memory_tools_write_to_namespace() -> None:
     store = _indexed_store()
     tools = memory.build_memory_tools(store, "u1")

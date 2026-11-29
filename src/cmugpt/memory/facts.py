@@ -213,33 +213,76 @@ def _ambiguity_message(candidates: list[SearchItem]) -> str:
     )
 
 
+async def _select_forget_target(
+    store: BaseStore,
+    namespace: tuple[str, str],
+    query: str,
+    exclude: frozenset[str] = frozenset(),
+) -> tuple[SearchItem | None, list[SearchItem]]:
+    """Select the fact that a forget request removes.
+
+    Return ``(item, candidates)``. `item` is the fact to delete. It is None if
+    no fact matches closely enough or if several facts match about equally
+    well. In the second case, `candidates` lists those facts, and it is empty
+    otherwise. An exact restatement of the best match skips the ambiguity
+    check.
+
+    Facts whose keys are in `exclude` are ignored. A preview passes the facts
+    that earlier requests would already have removed.
+    """
+    normalized_query = " ".join(query.split()).lower()
+    # With a semantic index, select the best match above the similarity threshold.
+    if has_index(store):
+        matches = await search(store, namespace, query, 4 + len(exclude))
+        remaining = [m for m in matches if m.key not in exclude][:4]
+        candidates = [m for m in remaining if (m.score or 0.0) >= _FORGET_FLOOR]
+        if not candidates:
+            return None, []
+        best = candidates[0]
+        exact = item_text(best).lower() == normalized_query
+        # Treat the request as ambiguous when the two best matches score about the same.
+        if (
+            not exact
+            and len(candidates) > 1
+            and ((best.score or 0.0) - (candidates[1].score or 0.0))
+            < _FORGET_AMBIGUITY_GAP
+        ):
+            return None, candidates
+        return best, []
+    # Without an index, fall back to keyword overlap.
+    pool = await search(store, namespace, None, MAX_FACTS)
+    tied = _keyword_matches([i for i in pool if i.key not in exclude], query)
+    exact_matches = [i for i in tied if item_text(i).lower() == normalized_query]
+    if exact_matches:
+        tied = exact_matches[:1]
+    if len(tied) > 1:
+        return None, tied
+    return (tied[0] if tied else None), []
+
+
 async def resolve_forget_targets(
     store: BaseStore, user_id: str, queries: list[str]
 ) -> list[str]:
-    """Return the facts that match the queries without deleting anything.
+    """Return the facts that `forget` would delete for the queries, in order.
 
-    Include every fact that scores above the forget threshold. Without an
-    index, include the top keyword matches. The result can list more facts than
-    `forget` would delete.
+    Delete nothing. Each query is resolved as if the earlier queries had
+    already removed their facts, because the forget tool handles the queries
+    one after another. A query with no close match or an ambiguous match adds
+    nothing.
     """
     namespace = (user_id, FACTS)
     texts: list[str] = []
-
-    def add(item: SearchItem) -> None:
-        text = item_text(item)
-        if text and text not in texts:
-            texts.append(text)
-
+    selected: set[str] = set()
     for query in queries:
-        if has_index(store):
-            matches = await search(store, namespace, query, 4)
-            for item in matches:
-                if (item.score or 0.0) >= _FORGET_FLOOR:
-                    add(item)
-        else:
-            pool = await search(store, namespace, None, MAX_FACTS)
-            for item in _keyword_matches(pool, query):
-                add(item)
+        item, _ = await _select_forget_target(
+            store, namespace, query, frozenset(selected)
+        )
+        if item is None:
+            continue
+        selected.add(item.key)
+        text = item_text(item)
+        if text:
+            texts.append(text)
     return texts
 
 
@@ -254,33 +297,9 @@ async def forget(store: BaseStore, user_id: str, query: str) -> str:
     Return a message that describes the result.
     """
     namespace = (user_id, FACTS)
-    normalized_query = " ".join(query.split()).lower()
-    item: SearchItem | None
-    # With a semantic index, select the best match above the similarity threshold.
-    if has_index(store):
-        matches = await search(store, namespace, query, 4)
-        candidates = [m for m in matches if (m.score or 0.0) >= _FORGET_FLOOR]
-        item = candidates[0] if candidates else None
-        exact = item is not None and item_text(item).lower() == normalized_query
-        # Leave memory unchanged when the two best matches score about the same.
-        if (
-            item is not None
-            and not exact
-            and len(candidates) > 1
-            and ((item.score or 0.0) - (candidates[1].score or 0.0))
-            < _FORGET_AMBIGUITY_GAP
-        ):
-            return _ambiguity_message(candidates)
-    else:
-        # Without an index, fall back to keyword overlap.
-        pool = await search(store, namespace, None, MAX_FACTS)
-        tied = _keyword_matches(pool, query)
-        exact_matches = [i for i in tied if item_text(i).lower() == normalized_query]
-        if exact_matches:
-            tied = exact_matches[:1]
-        if len(tied) > 1:
-            return _ambiguity_message(tied)
-        item = tied[0] if tied else None
+    item, candidates = await _select_forget_target(store, namespace, query)
+    if candidates:
+        return _ambiguity_message(candidates)
     if item is None:
         return "No matching memory found to forget."
     await store.adelete(namespace, item.key)

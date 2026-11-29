@@ -125,14 +125,15 @@ def build_memory_tools(store: BaseStore, user_id: str) -> list[BaseTool]:
         # The tool first reports what would be removed.
         if len(queries) > 1 and not confirmed:
             resolved = await resolve_forget_targets(store, user_id, queries)
-            if not resolved:
-                return "No matching memory found to forget."
-            listing = "; ".join(f"'{text}'" for text in resolved)
-            return (
-                f"Nothing was forgotten yet. This would remove: {listing}. "
-                "Confirm with the user exactly which of these to forget, "
-                "then call forget again with confirmed=true."
-            )
+            if resolved:
+                listing = "; ".join(f"'{text}'" for text in resolved)
+                return (
+                    f"Nothing was forgotten yet. This would remove: {listing}. "
+                    "Confirm with the user exactly which of these to forget, "
+                    "then call forget again with confirmed=true."
+                )
+            # No request would remove a fact, so no confirmation is needed.
+            # The loop below removes nothing and reports the reason.
         # Forget each requested fact and group the results.
         forgotten: list[str] = []
         ambiguous: list[str] = []
