@@ -4,9 +4,9 @@ Only the production deployment stores the OpenAI API key. Staging and preview
 deployments authenticate with a relay token and send their embedding and
 moderation requests through the production relay.
 
-The relay accepts only the endpoints and models that the agent uses, and it
-applies a rate limit across all clients. Accepted requests are forwarded to
-OpenAI with the production API key.
+The relay accepts only the endpoints and models that the agent uses. It also
+limits the request rate and the volume of embedding requests across all clients.
+Accepted requests are forwarded to OpenAI with the production API key.
 
 Relay instances in staging and previews do not have the API key. They serve the
 health endpoint and reject all other requests.
@@ -38,13 +38,24 @@ _ALLOWED_MODELS = {
     "moderations": frozenset({"omni-moderation-latest"}),
 }
 
-# Maximum request body size in bytes, matching the agent's limit.
-_MAX_BODY_BYTES = 256 * 1024
+# Maximum request body size in bytes for each endpoint.
+# The embedding limit fits a query at the agent's 8,000-character limit.
+# Such a query can reach about 100 KiB as token arrays, depending on its script.
+# Moderation is free, so it keeps the agent's 256 KiB request limit.
+_MAX_BODY_BYTES = {
+    "embeddings": 128 * 1024,
+    "moderations": 256 * 1024,
+}
+
+# Embedding bytes the relay forwards per rate-limit window, across all clients.
+# Embeddings are the only billed requests, so this limit caps the relay's cost.
+_EMBEDDING_BYTES_PER_WINDOW = 256 * 1024
+
 _TIMEOUT_SECONDS = 30.0
 _RATE_WINDOW_SECONDS = 60.0
 
-# Times of the requests forwarded within the current rate-limit window.
-_recent: deque[float] = deque()
+# Requests forwarded within the current rate-limit window, as (time, endpoint, size).
+_recent: deque[tuple[float, str, int]] = deque()
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -83,14 +94,22 @@ def _has_valid_token(request: Request) -> bool:
     )
 
 
-def _take_rate_slot() -> bool:
-    """Reserve a slot in the rate-limit window, or return False if it is full."""
+def _take_rate_slot(endpoint: str, size: int) -> bool:
+    """Reserve a slot in the rate-limit window, or return False if a limit is reached.
+
+    The window limits the number of forwarded requests and the total size of the
+    embedding requests among them.
+    """
     now = time.monotonic()
-    while _recent and now - _recent[0] >= _RATE_WINDOW_SECONDS:
+    while _recent and now - _recent[0][0] >= _RATE_WINDOW_SECONDS:
         _recent.popleft()
     if len(_recent) >= get_settings().relay_requests_per_minute:
         return False
-    _recent.append(now)
+    if endpoint == "embeddings":
+        used = sum(length for _, kind, length in _recent if kind == "embeddings")
+        if used + size > _EMBEDDING_BYTES_PER_WINDOW:
+            return False
+    _recent.append((now, endpoint, size))
     return True
 
 
@@ -120,11 +139,12 @@ async def forward(endpoint: str, request: Request) -> Response:
         return _error(HTTPStatus.UNAUTHORIZED, "Invalid or missing relay token.")
 
     # Reject oversized bodies before parsing them.
+    max_body_bytes = _MAX_BODY_BYTES[endpoint]
     length = request.headers.get("content-length")
-    if length is not None and length.isdigit() and int(length) > _MAX_BODY_BYTES:
+    if length is not None and length.isdigit() and int(length) > max_body_bytes:
         return _error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Request body is too large.")
     body = await request.body()
-    if len(body) > _MAX_BODY_BYTES:
+    if len(body) > max_body_bytes:
         return _error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Request body is too large.")
     try:
         payload = json.loads(body)
@@ -133,7 +153,7 @@ async def forward(endpoint: str, request: Request) -> Response:
     if not isinstance(payload, dict) or payload.get("model") not in allowed_models:
         return _error(HTTPStatus.BAD_REQUEST, "The relay does not forward this model.")
 
-    if not _take_rate_slot():
+    if not _take_rate_slot(endpoint, len(body)):
         return _error(HTTPStatus.TOO_MANY_REQUESTS, "The relay rate limit was reached.")
 
     # Forward the request body unchanged, authenticated with the production API key.

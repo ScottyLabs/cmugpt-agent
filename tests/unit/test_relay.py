@@ -12,6 +12,7 @@ import tomllib
 from collections.abc import Callable, Iterator
 from http import HTTPStatus
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -89,6 +90,13 @@ def _post(path: str, body: Any, token: str | None = RELAY_TOKEN):
 
 
 EMBEDDING_BODY = {"model": "text-embedding-3-large", "input": [[791, 6460, 374]]}
+
+
+def _body_of_size(model: str, size: int) -> bytes:
+    """Return a request body for `model` that is exactly `size` bytes long."""
+    head = f'{{"model":"{model}","input":"'.encode()
+    tail = b'"}'
+    return head + b"x" * (size - len(head) - len(tail)) + tail
 
 
 def test_health_does_not_depend_on_configuration(
@@ -245,6 +253,57 @@ def test_rate_limit(monkeypatch: pytest.MonkeyPatch) -> None:
         "third request in the window",
     )
     assert_equal(len(seen), 2, "only forwarded requests reach OpenAI")
+
+
+def test_body_limits_depend_on_the_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    _configure_production(monkeypatch)
+    seen = _mock_openai(monkeypatch, _ok)
+
+    # A query at the agent's character limit can reach about 100 KiB as token arrays.
+    long_query = _body_of_size("text-embedding-3-large", 100 * 1024)
+    too_large = _body_of_size("text-embedding-3-large", 128 * 1024 + 1)
+    # Moderation screens whole answers and is free, so it accepts larger bodies.
+    long_answer = _body_of_size("omni-moderation-latest", 200 * 1024)
+
+    assert_equal(
+        _post("/v1/embeddings", long_query).status_code, HTTPStatus.OK, "query"
+    )
+    assert_equal(
+        _post("/v1/embeddings", too_large).status_code,
+        HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+        "embedding over the limit",
+    )
+    assert_equal(
+        _post("/v1/moderations", long_answer).status_code, HTTPStatus.OK, "answer"
+    )
+    assert_equal(len(seen), 2, "only accepted requests reach OpenAI")
+
+
+def test_embedding_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    _configure_production(monkeypatch)
+    seen = _mock_openai(monkeypatch, _ok)
+    clock = [1000.0]
+    monkeypatch.setattr(relay, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    large = _body_of_size("text-embedding-3-large", 100 * 1024)
+
+    statuses = [_post("/v1/embeddings", large).status_code for _ in range(3)]
+    assert_equal(
+        statuses,
+        [HTTPStatus.OK, HTTPStatus.OK, HTTPStatus.TOO_MANY_REQUESTS],
+        "third 100 KiB request exceeds the 256 KiB budget",
+    )
+
+    # Moderation does not count toward the budget, and small embeddings still fit.
+    moderation = {"model": "omni-moderation-latest", "input": "hello"}
+    assert_equal(_post("/v1/moderations", moderation).status_code, HTTPStatus.OK, "mod")
+    assert_equal(
+        _post("/v1/embeddings", EMBEDDING_BODY).status_code, HTTPStatus.OK, "small"
+    )
+
+    # The budget is available again in the next window.
+    clock[0] += 60.0
+    assert_equal(_post("/v1/embeddings", large).status_code, HTTPStatus.OK, "next")
+    assert_equal(len(seen), 5, "only forwarded requests reach OpenAI")
 
 
 async def test_openai_client_works_through_the_relay(
