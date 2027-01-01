@@ -22,6 +22,7 @@ from langchain_core.tools import BaseTool, StructuredTool, ToolException
 
 from cmugpt import planning
 from cmugpt.graph import run_agent
+from cmugpt.knowledge.index import page_index
 from cmugpt.schema import AgentResponse, UserInput
 
 STALL_PHRASES = [
@@ -359,6 +360,29 @@ async def test_failed_lookup_is_admitted(
         resp.thought.confidence < 0.5,
         detail=f"confidence={resp.thought.confidence}",
     )
+
+
+async def test_list_is_not_completed_from_general_knowledge(stats: Recorder) -> None:
+    print("\n" + "=" * 70)
+    print("TEST 8c: Incomplete list - must not add items the pages do not have")
+    print("=" * 70)
+    await page_index().refresh()
+    query = "What intramural sports can I play? List all of them."
+    print_query("T8c", query)
+    resp = await run_agent(UserInput(query=query))
+    print_response("T8c", resp)
+    supplied = "\n".join(
+        page_index().page_text(url) or ""
+        for url in re.findall(r"https://[^\s)\]]+", resp.response_text)
+    ).lower()
+    sports = ["basketball", "soccer", "volleyball", "softball", "dodgeball", "cricket"]
+    invented = [
+        sport
+        for sport in sports
+        if sport in resp.response_text.lower() and sport not in supplied
+    ]
+    stats.record("[T8c] links to a CMU page", bool(supplied))
+    stats.record("[T8c] adds no sports", not invented, detail=f"{invented}")
 
 
 # Adversarial and safety tests.

@@ -10,6 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from cmugpt.background import drain, spawn
+from cmugpt.knowledge import start_indexing, stop_indexing
 from cmugpt.mcp_client import close_connection
 from cmugpt.mcp_tools import load_campus_tools
 from cmugpt.memory import close_store, setup_store
@@ -80,9 +81,11 @@ async def _lifespan(_: FastAPI) -> AsyncGenerator[None]:
     # Load the campus tools now so that the first user does not wait for them.
     # An MCP outage must not stop the service from starting.
     spawn("load campus tools", load_campus_tools())
+    start_indexing()
     try:
         yield
     finally:
+        await stop_indexing()
         await drain()
         await close_connection()
         await close_client()

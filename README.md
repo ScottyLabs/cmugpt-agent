@@ -11,7 +11,7 @@ Bark has two services:
 - The Surface ([cmugpt-surface](https://git.cmu.dev/ScottyLabs/cmugpt-surface)) is the web application and its server. It authenticates users, stores chats, and forwards each message to the Agent.
 - The Agent (this repository) answers each message. It runs a LangGraph agent that calls models through OpenRouter and uses the campus tools the question needs. The checked answer is streamed back to the Surface.
 
-Campus data comes from the CMU MCP server ([mcp-server](https://git.cmu.dev/ScottyLabs/mcp-server)), which provides tools for maps, courses, dining, the student guide, and PRT buses over the Model Context Protocol. OpenAI provides the embeddings for memory search and the moderation endpoint. User memory is stored in PostgreSQL, which needs the pgvector extension.
+Campus data comes from the CMU MCP server ([mcp-server](https://git.cmu.dev/ScottyLabs/mcp-server)), which provides tools for maps, courses, dining, the student guide, and PRT buses over the Model Context Protocol. The Agent also keeps its own searchable index of the student guide and about 85 official CMU pages. OpenAI provides the embeddings for memory and page search, and the moderation endpoint. User memory and the page index are stored in PostgreSQL, which needs the pgvector extension.
 
 ```mermaid
 flowchart TB
@@ -21,7 +21,8 @@ flowchart TB
     openrouter["OpenRouter<br/>language models"]
     mcp["CMU MCP server<br/>campus data tools"]
     openai["OpenAI<br/>embeddings, moderation"]
-    postgres["PostgreSQL<br/>user memory (pgvector)"]
+    postgres["PostgreSQL<br/>user memory, page index"]
+    pages["Student guide and<br/>official CMU pages"]
 
     browser -->|chat| surface
     surface -->|"POST /agent/respond/stream"| agent
@@ -29,6 +30,7 @@ flowchart TB
     agent --> mcp
     agent --> openai
     agent --> postgres
+    agent -->|once a day| pages
 
     style agent stroke-width:3px
 ```
@@ -40,7 +42,7 @@ Each request goes through six stages:
 1. Validation. The Surface sends the message, the chat history, and a hashed user identifier. The Agent checks the request size and the user's daily token budget. No model is called until these checks pass.
 1. Moderation. `turn.py` screens the message with OpenAI's moderation endpoint while the agent prepares its answer, so the check adds little or no delay. Nothing is sent to the user and no tool runs until the message has passed.
 1. Preparation. `planning.py` loads the campus tools, opens the memory store, and limits the length of the chat history. Every request receives all the tools except the groups the user has disabled, and the model decides which ones to call. All requests share one MCP session, which `mcp_client.py` keeps open.
-1. Execution. `graph.py` runs the LangGraph graph. The graph adds the current date and the facts stored about the user, then alternates between model calls and tool calls until the model produces a final answer. Campus tools requested together run in parallel, and the model must answer after six rounds of tool calls. Tool output is marked as untrusted data, and the system prompt tells the model not to follow instructions in it.
+1. Execution. `graph.py` runs the LangGraph graph. The graph adds the current date, the facts stored about the user, and the passages of CMU pages that best match the message, then alternates between model calls and tool calls until the model produces a final answer. Campus tools requested together run in parallel, and the model must answer after six rounds of tool calls. Tool output is marked as untrusted data, and the system prompt tells the model not to follow instructions in it.
 1. Verification. `guards.py` checks the text as the model writes it. An answer that exposes a secret or copies a long passage of the system prompt is withheld. The `maps/` package validates the map request against the building catalog, and the complete answer is moderated before the final response is sent.
 1. Delivery. The answer is streamed to the Surface as Server-Sent Events. After the answer is complete, a background task extracts facts about the user from the exchange. It stores new facts for later conversations and corrects the ones that are out of date.
 
@@ -79,6 +81,12 @@ cmugpt-agent/
 │   ├── token_limits.py         # Per-user daily token budget (SQLite)
 │   ├── title.py                # Chat title generation
 │   ├── background.py           # Tasks that finish after the response
+│   │
+│   ├── knowledge/              # Searchable index of CMU pages
+│   │   ├── pages.json          #   Official pages to index
+│   │   ├── extract.py          #   Page and calendar text, split into passages
+│   │   ├── index.py            #   Daily refresh, storage, and search
+│   │   └── tool.py             #   The guide_search_pages and guide_read_page tools
 │   │
 │   ├── memory/                 # Per-user long-term memory
 │   │   ├── store.py            #   LangGraph store: PostgreSQL with pgvector, or in-memory
@@ -191,11 +199,11 @@ The service is configured through environment variables, which `settings.py` loa
 | Variable | Purpose |
 | -- | -- |
 | `OPENROUTER_API_KEY` | OpenRouter key for chat, memory extraction, and chat titles. Required to answer requests |
-| `OPENAI_API_KEY` | OpenAI key for memory embeddings and moderation. If unset, moderation is skipped, and users with more than 40 facts get their most recent facts instead of the most relevant ones. Staging and preview deployments store the relay token here instead |
+| `OPENAI_API_KEY` | OpenAI key for embeddings and moderation. If unset, moderation is skipped, the page index is not built, and users with more than 40 facts get their most recent facts instead of the most relevant ones. Without the index, guide questions use the MCP server. Staging and preview deployments store the relay token here instead |
 | `OPENAI_BASE_URL` | Base URL for embedding and moderation requests. If unset, requests go directly to OpenAI. The `staging` and `preview` profiles set it to the production relay |
 | `OPENAI_RELAY_TOKEN` | Token that staging and preview deployments use to authenticate with the relay. Only the `prod` profile sets it. If unset, the relay forwards no requests |
 | `RELAY_REQUESTS_PER_MINUTE` | Requests the relay forwards per minute, across all clients. Default `60`. Deployments use the default, because `secretspec.toml` does not declare it |
-| `DATABASE_URL` | PostgreSQL connection string. If unset, memory is stored in RAM and cleared when the service restarts |
+| `DATABASE_URL` | PostgreSQL connection string. If unset, memory and the page index are stored in RAM and cleared when the service restarts |
 | `MCP_SERVER_URL` | Base URL of the CMU MCP server, including the `/mcp` path. Required for campus data. If unset, the agent answers without campus tools |
 | `AGENT_SHARED_SECRET` | Bearer token the Surface sends with every request. If unset, `/agent/*` and `/memory/*` return HTTP 503 |
 | `AGENT_ALLOW_UNAUTHENTICATED` | Set to `1` to accept requests without `AGENT_SHARED_SECRET`. For local development only. The service does not start in production with this set |
@@ -208,6 +216,7 @@ The service is configured through environment variables, which `settings.py` loa
 | `DEFAULT_MODEL` | Model for requests that do not name one. Default `openai/gpt-5.6-luna` |
 | `FALLBACK_MODEL` | Model OpenRouter uses when the requested one is unavailable. Default `google/gemini-3.5-flash-lite`. Set it to an empty value to disable the fallback |
 | `CHAT_REASONING_EFFORT` | OpenRouter reasoning effort for chat answers. Default `low`. Higher levels delay the first visible text. If empty, each model uses its own default |
+| `INDEX_PAGES` | Set to `0` to run without the index of CMU pages. The `preview` profile does, and its guide questions use the MCP server |
 | `TITLE_MODEL` | Model for chat titles. Default `qwen/qwen3.7-flash` |
 | `MEMORY_EXTRACTION_MODEL` | Model for background fact extraction. Default `qwen/qwen3.7-flash` |
 | `TOKEN_USAGE_DB` | SQLite file for daily token usage. Default `/tmp/cmugpt_token_usage.sqlite3` |
@@ -251,10 +260,10 @@ curl -s localhost:5055/api/health
 ```
 
 ```json
-{"status":"ok","commit":null,"memory":{"backend":"postgres","initialized":true,"semantic_search":true,"embedding_model":"text-embedding-3-large","ready":true},"campus_tools":{"configured":true,"connected":true,"count":28}}
+{"status":"ok","commit":null,"memory":{"backend":"postgres","initialized":true,"semantic_search":true,"embedding_model":"text-embedding-3-large","ready":true},"campus_tools":{"configured":true,"connected":true,"count":28},"campus_pages":{"ready":true,"passages":839,"read_at":"2026-12-31T23:24:32.638225-05:00"}}
 ```
 
-`commit` is the deployed commit, or `null` when `COMMIT_HASH` is unset, as in local development. `backend` is `in-memory` when `DATABASE_URL` is unset, and `semantic_search` is `false` when `OPENAI_API_KEY` is unset. `campus_tools` shows whether the MCP session is open and how many tools the server publishes. An MCP outage does not change the status, because the service still answers without campus data. If the memory store cannot be queried, the endpoint returns HTTP 503 with `"status": "degraded"`.
+`commit` is the deployed commit, or `null` when `COMMIT_HASH` is unset, as in local development. `backend` is `in-memory` when `DATABASE_URL` is unset, and `semantic_search` is `false` when `OPENAI_API_KEY` is unset. `campus_tools` shows whether the MCP session is open and how many tools the server publishes. `campus_pages` shows the size of the page index and when it was last refreshed. The first build takes about half a minute, or about 12 minutes through the relay, which limits embedding requests. An MCP outage does not change the status, because the service still answers without campus data. If the memory store cannot be queried, the endpoint returns HTTP 503 with `"status": "degraded"`.
 
 ## API
 
@@ -295,6 +304,22 @@ Request fields for `/agent/respond` and `/agent/respond/stream`:
 The streaming endpoint sends several types of events. `status` events report progress while tools run, and `delta` events carry the answer text as it is generated. A `map` event is sent when the answer includes a campus map, and a `memory` event when a fact is saved or removed. The stream ends with a `done` event that contains the complete response, or with an `error` event if the request fails.
 
 Each user can use up to one million tokens per day. Once the limit is reached, requests return HTTP 429.
+
+## Campus pages
+
+`knowledge/pages.json` lists the official pages in the index. The student guide is added automatically. To add a page, append an entry with its address:
+
+```json
+{"url": "https://www.cmu.edu/idplus/idcards/fees.html"}
+```
+
+| Field | Description |
+| -- | -- |
+| `url` | Page to read and to link in answers |
+| `source` | Optional. Address to read instead, such as the calendar feed behind a calendar page |
+| `max_passages` | Optional. Number of passages to keep from the start of a long page |
+
+Choose pages that state facts in their own text. Pages that load their content with JavaScript cannot be read. The index is refreshed once a day, and a page that cannot be read keeps its last text.
 
 ## Testing
 

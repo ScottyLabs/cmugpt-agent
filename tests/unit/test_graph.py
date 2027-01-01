@@ -243,8 +243,8 @@ async def test_turn_context_has_the_date_and_memory() -> None:
     await memory.add_fact(store, "veg", "Is vegetarian")
     late_evening = datetime(2027, 1, 1, 4, 30, tzinfo=UTC)
     context = await planning.build_turn_context(store, "veg", "food", now=late_evening)
-    assert "Thursday, December 31, 2026, 11:30 PM" in context
-    assert "Is vegetarian" in context
+    assert "Thursday, December 31, 2026, 11:30 PM" in context.text
+    assert "Is vegetarian" in context.text
     # Answers are checked against this part, which must not have personal facts.
 
 
@@ -258,7 +258,7 @@ async def test_turn_context_survives_a_stalled_store(
     monkeypatch.setattr(planning, "recall", stall)
     monkeypatch.setattr(planning, "_MEMORY_TIMEOUT_SECONDS", 0.05)
     context = await planning.build_turn_context(InMemoryStore(), "veg", "food")
-    assert "Pittsburgh" in context
+    assert "Pittsburgh" in context.text
 
 
 async def test_plan_continues_without_memory(monkeypatch: pytest.MonkeyPatch) -> None:

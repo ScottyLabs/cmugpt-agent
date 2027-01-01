@@ -165,6 +165,14 @@ async def ensure_store() -> BaseStore:
     return _store if _store is not None else await setup_store()
 
 
+def database_pool() -> Any:
+    """Return the PostgreSQL connection pool, or None without a database.
+
+    The page index uses the same pool as the memory store.
+    """
+    return getattr(_store, "conn", None) if _pg_cm is not None else None
+
+
 async def close_store() -> None:
     """Close the store and its PostgreSQL connection pool."""
     global _store, _pg_cm
@@ -286,6 +294,14 @@ async def _setup_postgres_store(store: Any, db_url: str) -> None:
             await asyncio.sleep(0.1)
         try:
             await store.setup()
+            # Passages of campus pages (see knowledge/index.py).
+            await conn.execute(
+                "CREATE TABLE IF NOT EXISTS agent_memory.campus_passages ("
+                "key text PRIMARY KEY, url text NOT NULL, title text NOT NULL, "
+                "heading text NOT NULL, body text NOT NULL, "
+                "read_at timestamptz NOT NULL, topic text NOT NULL, "
+                "embedding real[] NOT NULL)"
+            )
         finally:
             await conn.execute("SELECT pg_advisory_unlock(%s)", (_PG_SETUP_LOCK_ID,))
 

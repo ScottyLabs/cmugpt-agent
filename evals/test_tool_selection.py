@@ -1,8 +1,9 @@
 """Live evaluation of the tools the model chooses for a question.
 
 Each question is sent once with the real prompt and tools, and only the first
-model pass is checked. The map questions are answered in full. Run this after
-changing the prompt, the tools, or the model.
+model pass is checked. The index of CMU pages is built first, and the passages it
+finds are sent as they are in a real turn. The map questions are answered in
+full. Run this after changing the prompt, the tools, or the model.
 """
 
 import asyncio
@@ -13,7 +14,9 @@ import pytest
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from cmugpt.graph import run_agent
+from cmugpt.knowledge import index
 from cmugpt.llm import chat_model
+from cmugpt.maps.inference import SHOW_MAP_TOOL_NAME
 from cmugpt.mcp_tools import tool_group
 from cmugpt.planning import build_turn_context, plan_turn
 from cmugpt.prompts import build_system_prompt
@@ -102,10 +105,15 @@ class FirstPass:
 
     calls: list[dict[str, Any]]
     text: str
+    # Whether the supplied CMU pages are enough. The answer links to one of them,
+    # or the model only asks for a map before it answers.
+    uses_pages: bool
 
 
 async def _first_passes(questions: list[str]) -> list[FirstPass]:
     """Return the first model pass for each question."""
+    if not index.page_index().ready:
+        await index.page_index().refresh()
     plan = await plan_turn(UserInput(query=""), None)
     assert plan.campus_data_available, "the MCP server published no tools"
     settings = get_settings()
@@ -117,18 +125,24 @@ async def _first_passes(questions: list[str]) -> list[FirstPass]:
 
     async def ask(question: str) -> FirstPass:
         async with limit:
-            context = await build_turn_context(None, None, question)
+            context = await build_turn_context(
+                None, None, question, search_pages=plan.search_pages
+            )
             reply = await model.ainvoke(
                 [
                     SystemMessage(content=prompt),
-                    SystemMessage(content=context),
+                    SystemMessage(content=context.text),
                     HumanMessage(content=question),
                 ]
             )
         assert isinstance(reply, AIMessage)
-        return FirstPass(
-            calls=[dict(call) for call in reply.tool_calls], text=str(reply.text)
-        )
+        calls = [dict(call) for call in reply.tool_calls]
+        names = {call["name"] for call in calls}
+        only_maps = names == {SHOW_MAP_TOOL_NAME}
+        text = str(reply.text)
+        cites_page = any(url in text for url in context.page_urls)
+        uses_pages = cites_page or (only_maps and bool(context.page_urls))
+        return FirstPass(calls=calls, text=text, uses_pages=uses_pages)
 
     return list(await asyncio.gather(*(ask(question) for question in questions)))
 
@@ -150,6 +164,8 @@ async def test_campus_questions_reach_a_suitable_tool() -> None:
     ):
         names = [call["name"] for call in first.calls]
         used = {tool_group(name) for name in names}
+        if first.uses_pages:
+            used.add("guide")
         if not used & set(groups.split()):
             wrong.append(
                 f"{question!r}: expected {groups}, called {names} {first.text[:200]!r}"

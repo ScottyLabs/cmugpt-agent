@@ -12,17 +12,20 @@ import pytest
 import uvicorn
 
 from cmugpt import openai_api
+from cmugpt.knowledge import index
 
 
 @pytest.fixture(autouse=True)
 def _offline(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Keep every test off the network and independent of earlier tests.
 
-    The keys in a developer's .env file would otherwise start real requests.
+    The keys in a developer's .env file would otherwise start real requests, for
+    example when a test runs the app and the app indexes the CMU pages.
     """
     monkeypatch.setenv("OPENAI_API_KEY", "")
     monkeypatch.setenv("MCP_SERVER_URL", "")
     monkeypatch.setenv("TOKEN_USAGE_DB", str(tmp_path / "usage.sqlite3"))
+    monkeypatch.setattr(index, "_index", index.PageIndex())
     # The client of an earlier test belongs to an event loop that is now closed.
     monkeypatch.setattr(openai_api, "_client", None)
 

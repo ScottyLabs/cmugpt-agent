@@ -21,6 +21,7 @@ from .guards import (
     IDENTITY_PHRASE,
     REFUSAL_TEXT,
 )
+from .knowledge import SEARCH_PAGES_TOOL_NAME
 from .maps.buildings import CURATED_NICKNAMES, LOCATION_ID_TO_LABEL
 from .maps.inference import SHOW_MAP_TOOL_NAME
 from .mcp_tools import TOOL_GROUP_LABELS, disabled_group_labels, tool_group
@@ -173,10 +174,27 @@ _GROUP_GUIDANCE = {
 }
 
 
+# Guidance for the guide group when the page index is available.
+_PAGES_GUIDANCE = (
+    "the student guide and official CMU pages: deadlines and the academic "
+    "calendar, registration, housing, maintenance, dining plans, IDs, printing, "
+    "wifi, library and gym hours, health, parking, shuttles, offices, clubs, and "
+    "policies. The context message already has the passages that best match the "
+    "user's message. Answer from them when they cover the question, and search "
+    "only for a part they do not cover. If one search does not find it either, "
+    "say so. A passage that mentions a course, a restaurant, or a bus can be "
+    "outdated, so look those up with their own tools first. Every campus fact in "
+    "your answer must be stated in a passage or a tool result. Always link each "
+    "page you used, like `[HUB](url)`, even in a short answer. Compare dates "
+    "with today's date: give the next one unless the user asks about another "
+    "year. If pages disagree about a semester date, the academic calendar is "
+    "right."
+)
+
 _OUTAGE_NOTICE = (
     "## Live campus lookups are unavailable\n"
     "The campus data service cannot be reached right now, so you have no dining, "
-    "course, guide, route, or bus lookups. If the answer needs that data, say that "
+    "course, route, or bus lookups. If the answer needs that data, say that "
     "these lookups are temporarily unavailable, share only general knowledge "
     "marked as such, and name an official source.\n"
     "\n"
@@ -186,9 +204,12 @@ _OUTAGE_NOTICE = (
 def _campus_tools_section(tools: list[BaseTool], campus_data_available: bool) -> str:
     """Return guidance for the bound campus tools, and a notice during an outage."""
     names = {tool.name for tool in tools} - {SHOW_MAP_TOOL_NAME}
+    guidance = dict(_GROUP_GUIDANCE)
+    if SEARCH_PAGES_TOOL_NAME in names:
+        guidance["guide"] = _PAGES_GUIDANCE
     groups = {tool_group(name) for name in names}
     lines = [
-        f"- `{group}_*`: {_GROUP_GUIDANCE[group]}"
+        f"- `{group}_*`: {guidance[group]}"
         for group in TOOL_GROUP_LABELS
         if group in groups
     ]

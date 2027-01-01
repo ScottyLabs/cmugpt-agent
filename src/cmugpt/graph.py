@@ -52,6 +52,7 @@ from .guards import (
     compute_thought,
     is_flagrant_injection,
 )
+from .knowledge import SEARCH_PAGES_TOOL_NAME
 from .llm import chat_model, reported_tokens
 from .maps.inference import SHOW_MAP_TOOL_NAME, requested_map
 from .planning import TurnPlan, build_turn_context, plan_turn, sanitize_history
@@ -86,9 +87,11 @@ class AgentState(TypedDict):
     query: str
     # Owner of the memory namespace and the daily token budget for this run.
     user_id: str | None
-    # Date and memory, and the position in `messages` where they belong.
+    # Date, memory, and CMU pages, and the position in `messages` where they belong.
     turn_context: str
     context_index: int
+    # Links in the CMU pages of the context.
+    page_urls: list[str]
     # Data tool calls, including the tools that display a map.
     tool_invocations: Annotated[list[dict[str, Any]], operator.add]
     tool_rounds: Annotated[int, operator.add]
@@ -285,6 +288,10 @@ async def _postprocess_node(state: AgentState, writer: StreamWriter) -> dict[str
     invocations = state["tool_invocations"]
     # maps_show_map returns no data, so it does not count as a lookup.
     lookups = [call for call in invocations if call["name"] != SHOW_MAP_TOOL_NAME]
+    # The pages in the context count as a lookup if the answer has one of their links.
+    if any(url.rstrip("/") in state["response_text"] for url in state["page_urls"]):
+        search = {"name": SEARCH_PAGES_TOOL_NAME, "arguments": {}, "ok": True}
+        lookups.append(search)
 
     sent = (state["preamble"] + state["response_text"]).strip()
     replaced = state["leak_detected"]
@@ -316,15 +323,16 @@ async def _postprocess_node(state: AgentState, writer: StreamWriter) -> dict[str
 
 
 def _build_context_node(plan: TurnPlan) -> _Node:
-    """Build the node that adds the date and the user's memory to the turn."""
+    """Build the node that adds the date, memory, and CMU pages to the turn."""
 
     async def context_node(state: AgentState, writer: StreamWriter) -> dict[str, Any]:
         context = await build_turn_context(
             plan.store,
             state["user_id"],
             state["query"],
+            search_pages=plan.search_pages,
         )
-        return {"turn_context": context}
+        return {"turn_context": context.text, "page_urls": context.page_urls}
 
     return context_node
 
@@ -383,6 +391,7 @@ def _initial_state(
         query=user_input.query,
         user_id=user_input.user_id,
         turn_context="",
+        page_urls=[],
         context_index=len(messages),
         tool_invocations=[],
         tool_rounds=0,

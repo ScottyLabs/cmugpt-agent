@@ -60,6 +60,8 @@ class Settings(BaseSettings):
     # Reasoning effort for chat answers, or empty for the model's own default.
     # More reasoning delays the first visible text.
     chat_reasoning_effort: str = "low"
+    # Whether to build the index of CMU pages. Previews turn it off.
+    index_pages: bool = True
     title_model: str = "qwen/qwen3.7-flash"
     memory_extraction_model: str = "qwen/qwen3.7-flash"
     # SQLite file that stores per-user daily token usage.

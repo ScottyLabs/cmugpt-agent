@@ -17,11 +17,13 @@ from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
 from langchain_core.tools import BaseTool
 from langgraph.store.base import BaseStore
 
+from .knowledge import build_page_tools, find_passages, page_index
 from .maps.tool import build_show_map_tool
 from .mcp_tools import (
     filter_tools,
     load_campus_tools,
     normalize_disabled_groups,
+    tool_group,
 )
 from .memory import build_memory_tools, ensure_store, is_valid_user_id, recall
 from .schema import UserInput
@@ -51,6 +53,8 @@ class TurnPlan:
     store: BaseStore | None
     # Whether the MCP tools are available. False during an MCP outage.
     campus_data_available: bool
+    # Whether to look for CMU pages that match the user's message.
+    search_pages: bool = False
 
 
 async def _open_store(user_id: str | None) -> BaseStore | None:
@@ -77,7 +81,13 @@ async def plan_turn(
         load_campus_tools(), _open_store(user_input.user_id)
     )
     tools = filter_tools(published, disabled_tools)
-    if "maps" not in normalize_disabled_groups(disabled_tools):
+    disabled = normalize_disabled_groups(disabled_tools)
+    # The page index includes the guide, so it replaces the guide's MCP tools.
+    search_pages = page_index().ready and "guide" not in disabled
+    if search_pages:
+        tools = [tool for tool in tools if tool_group(tool.name) != "guide"]
+        tools.extend(build_page_tools())
+    if "maps" not in disabled:
         tools.append(build_show_map_tool())
     if store is not None and user_input.user_id:
         tools.extend(build_memory_tools(store, user_input.user_id))
@@ -85,6 +95,7 @@ async def plan_turn(
         tools,
         store,
         campus_data_available=bool(published),
+        search_pages=search_pages,
     )
 
 
@@ -114,6 +125,20 @@ def sanitize_history(
     return kept[::-1]
 
 
+async def _no_passages() -> tuple[str, list[str]]:
+    """Return an empty result for turns that do not search the pages."""
+    return "", []
+
+
+@dataclass(frozen=True)
+class TurnContext:
+    """The message with the information that changes between turns."""
+
+    text: str
+    # Links in the CMU pages.
+    page_urls: list[str]
+
+
 async def _recall(store: BaseStore | None, user_id: str | None, query: str) -> str:
     """Return the user's memory, or an empty string if it is not available."""
     if store is None or not user_id:
@@ -131,17 +156,24 @@ async def build_turn_context(
     user_id: str | None,
     query: str,
     *,
+    search_pages: bool = False,
     now: datetime | None = None,
-) -> str:
-    """Return a message with the date and the user's memory.
+) -> TurnContext:
+    """Collect the date, the user's memory, and the CMU pages that match the query.
 
     They are kept out of the system prompt so that the prompt stays identical
     between requests and the model provider can reuse its cache.
     """
-    memory = await _recall(store, user_id, query)
+    memory, (pages, page_urls) = await asyncio.gather(
+        _recall(store, user_id, query),
+        find_passages(query) if search_pages else _no_passages(),
+    )
     local = (now or datetime.now(_CAMPUS_TIME_ZONE)).astimezone(_CAMPUS_TIME_ZONE)
     date = (
         "## Context for this turn\n"
         f"Current date and time in Pittsburgh: {local:%A, %B %-d, %Y, %-I:%M %p}."
     )
-    return "\n\n".join(part for part in (date, memory) if part)
+    return TurnContext(
+        text="\n\n".join(part for part in (date, memory, pages) if part),
+        page_urls=page_urls,
+    )

@@ -1,0 +1,485 @@
+"""Semantic index of the student guide and official CMU pages.
+
+The index is small enough to keep in memory, where a search takes a few
+milliseconds. PostgreSQL stores a copy, so that a restart does not have to read
+and embed every page again. Passages are kept apart from user memory, because
+thousands of them in the same vector index could hide a user's own facts.
+
+The pages are read again once a day. A page that cannot be read keeps its
+earlier passages.
+"""
+
+import asyncio
+import hashlib
+import json
+import logging
+import math
+from array import array
+from collections import Counter
+from collections.abc import Iterable
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
+from importlib.resources import files
+from typing import Any
+from urllib.parse import urlparse
+
+import httpx
+
+from .. import openai_api
+from ..mcp_client import get_connection
+from ..memory.store import database_pool
+from ..settings import get_settings
+from .extract import (
+    Section,
+    parse_calendar,
+    parse_html,
+    parse_markdown,
+    to_passages,
+)
+
+logger = logging.getLogger(__name__)
+
+# Embedding settings. Shorter vectors than those of user memory are accurate enough for a few hundred passages, and they make the in-memory search faster.
+_EMBED_MODEL = "text-embedding-3-large"
+_EMBED_DIMS = 1024
+_EMBED_TIMEOUT_SECONDS = 30.0
+_BATCH_SIZE = 16
+# Pause between batches when requests go through the relay.
+# The relay limits the embedding volume per minute for all staging deployments,
+# and indexing must leave room for user requests.
+_RELAY_PAUSE_SECONDS = 15.0
+
+# Age at which the pages are read again, and the delay after a failed attempt.
+REFRESH_INTERVAL = timedelta(days=1)
+_RETRY_DELAY = timedelta(minutes=15)
+
+_FETCH_TIMEOUT_SECONDS = 20.0
+_MAX_CONCURRENT_FETCHES = 4
+_USER_AGENT = "campus-page-indexer/1.0"
+# Larger responses are skipped. The largest page in the list is about 150 KB.
+_MAX_PAGE_BYTES = 3 * 1024 * 1024
+
+# A line on this many pages of one site belongs to a menu or footer.
+_BOILERPLATE_PAGES = 4
+
+# Maximum number of passages from one page in a search result.
+_MAX_PER_PAGE = 3
+
+_GUIDE_URL = "https://cmu.guide"
+
+
+@dataclass(frozen=True)
+class Passage:
+    """A part of a page. `url` is the page to cite."""
+
+    url: str
+    title: str
+    heading: str
+    text: str
+    # Time at which the page was read.
+    read_at: datetime
+    # What a question is compared with, if it is not the heading and the text.
+    topic: str = ""
+
+    @property
+    def key(self) -> str:
+        """Identify the content, so that unchanged passages keep their vectors."""
+        content = "\n".join((self.url, self.title, self.heading, self.text, self.topic))
+        return hashlib.sha256(content.encode()).hexdigest()
+
+    @property
+    def search_text(self) -> str:
+        """Return the text that questions are compared with."""
+        return f"{self.title}\n{self.topic or f'{self.heading}\n{self.text}'}"
+
+
+@dataclass(frozen=True)
+class Match:
+    """A passage and its similarity to the query, from -1 to 1."""
+
+    passage: Passage
+    score: float
+
+
+@dataclass(frozen=True)
+class _Page:
+    """A page as read from its source."""
+
+    url: str
+    title: str
+    sections: list[Section]
+    max_passages: int | None = None
+
+
+async def _embed(texts: list[str], timeout: float) -> list["array[float]"]:
+    """Return the embedding of each text."""
+    response = await openai_api.post(
+        "embeddings",
+        {"model": _EMBED_MODEL, "dimensions": _EMBED_DIMS, "input": texts},
+        timeout=timeout,
+    )
+    response.raise_for_status()
+    return [array("f", entry["embedding"]) for entry in response.json()["data"]]
+
+
+async def _read_official_page(
+    client: httpx.AsyncClient, entry: dict[str, Any]
+) -> _Page:
+    """Read one page of pages.json.
+
+    `source` names the address to read when it differs from the page to cite,
+    and `max_passages` keeps only the beginning of a long page.
+    """
+    url = entry["url"]
+    response = await client.get(entry.get("source", url))
+    response.raise_for_status()
+    if len(response.content) > _MAX_PAGE_BYTES:
+        raise ValueError("the page is too large")
+    if "text/calendar" in response.headers.get("content-type", ""):
+        return _Page(url, "Academic Calendar", parse_calendar(response.text))
+    title, sections = parse_html(response.text, str(response.url))
+    return _Page(url, title, sections, entry.get("max_passages"))
+
+
+def _official_entries() -> list[dict[str, Any]]:
+    """Return the entries of pages.json."""
+    return json.loads(files(__package__).joinpath("pages.json").read_text())
+
+
+async def _read_official_pages() -> list[_Page]:
+    """Read the pages in pages.json and skip the ones that fail."""
+    entries = _official_entries()
+    limit = asyncio.Semaphore(_MAX_CONCURRENT_FETCHES)
+
+    async with httpx.AsyncClient(
+        timeout=_FETCH_TIMEOUT_SECONDS,
+        follow_redirects=True,
+        headers={"User-Agent": _USER_AGENT},
+    ) as client:
+
+        async def read(entry: dict[str, Any]) -> _Page | None:
+            async with limit:
+                try:
+                    return await _read_official_page(client, entry)
+                except (httpx.HTTPError, ValueError) as exc:
+                    logger.warning(
+                        "cannot index %s (%s)", entry["url"], type(exc).__name__
+                    )
+                    return None
+
+        pages = await asyncio.gather(*(read(entry) for entry in entries))
+    return [page for page in pages if page is not None]
+
+
+async def _read_guide_pages() -> list[_Page]:
+    """Read the student guide through the MCP server."""
+    connection = get_connection()
+    if connection is None:
+        return []
+
+    async def call(name: str, arguments: dict[str, Any]) -> Any:
+        result = await connection.call_tool(name, arguments)
+        text = "".join(getattr(part, "text", "") for part in result.content)
+        if result.isError:
+            raise ValueError(f"{name} failed")
+        return json.loads(text)
+
+    limit = asyncio.Semaphore(_MAX_CONCURRENT_FETCHES)
+
+    async def read(path: str) -> _Page | None:
+        async with limit:
+            try:
+                page = await call("guide_get_page", {"path": path})
+            except Exception as exc:  # noqa: BLE001 - skip this page
+                logger.warning("cannot index %s (%s)", path, type(exc).__name__)
+                return None
+        name = path.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+        url = f"{_GUIDE_URL}/" if name == "index" else f"{_GUIDE_URL}/{name}/"
+        return _Page(
+            url, f"CMU Guide: {page['title']}", parse_markdown(page["content"])
+        )
+
+    try:
+        listing = await call("guide_list_pages", {})
+    except Exception as exc:  # noqa: BLE001 - continue with the official pages
+        logger.warning("cannot list the guide pages (%s)", type(exc).__name__)
+        return []
+    # Files outside this folder, such as the README, are not published pages.
+    paths = [page["path"] for page in listing if "src/pages/" in page["path"]]
+    pages = await asyncio.gather(*(read(path) for path in paths))
+    return [page for page in pages if page is not None]
+
+
+def _without_boilerplate(pages: list[_Page]) -> list[_Page]:
+    """Remove the lines that repeat across the pages of a site."""
+
+    def lines(page: _Page) -> set[str]:
+        return {line for s in page.sections for line in s.text.split("\n")}
+
+    counts = Counter(
+        (urlparse(page.url).netloc, line) for page in pages for line in lines(page)
+    )
+
+    def keep(page: _Page, line: str) -> bool:
+        return counts[urlparse(page.url).netloc, line] < _BOILERPLATE_PAGES
+
+    return [
+        _Page(
+            page.url,
+            page.title,
+            [
+                replace(
+                    section,
+                    text="\n".join(
+                        x for x in section.text.split("\n") if keep(page, x)
+                    ),
+                )
+                for section in page.sections
+            ],
+            page.max_passages,
+        )
+        for page in pages
+    ]
+
+
+def _passages_of(pages: list[_Page], read_at: datetime) -> list[Passage]:
+    """Split the pages into passages."""
+    return [
+        Passage(
+            page.url, page.title, section.heading, section.text, read_at, section.topic
+        )
+        for page in pages
+        for section in to_passages(page.sections)[: page.max_passages]
+    ]
+
+
+async def _wait(seconds: float) -> None:
+    """Wait until the next refresh."""
+    await asyncio.sleep(seconds)
+
+
+class PageIndex:
+    """The passages with their vectors."""
+
+    def __init__(self) -> None:
+        self._passages: list[Passage] = []
+        # Vectors by passage key. Vectors from an interrupted refresh are kept,
+        # so that the next attempt continues where it stopped.
+        self._vectors: dict[str, array[float]] = {}
+
+    @property
+    def ready(self) -> bool:
+        """Return whether the index can be searched."""
+        return bool(self._passages)
+
+    @property
+    def read_at(self) -> datetime | None:
+        """Return when the pages were last read."""
+        return max((passage.read_at for passage in self._passages), default=None)
+
+    def status(self) -> dict[str, Any]:
+        """Describe the index for the health endpoint."""
+        return {
+            "ready": self.ready,
+            "passages": len(self._passages),
+            "read_at": self.read_at.isoformat() if self.read_at else None,
+        }
+
+    def replace(
+        self, passages: Iterable[Passage], vectors: dict[str, "array[float]"]
+    ) -> None:
+        """Replace the contents of the index."""
+        # Two pages can share a passage key only if they are the same page.
+        unique = {passage.key: passage for passage in passages}
+        self._passages = list(unique.values())
+        self._vectors = {key: vectors[key] for key in unique}
+
+    async def search(
+        self, query: str, *, limit: int, min_score: float, timeout: float
+    ) -> list[Match]:
+        """Return the passages most similar to the query, best first.
+
+        Passages with the same text and different topics count once.
+        """
+        if not self.ready:
+            return []
+        [target] = await _embed([query], timeout)
+        ranked = sorted(
+            (
+                Match(passage, math.sumprod(target, self._vectors[passage.key]))
+                for passage in self._passages
+            ),
+            key=lambda match: match.score,
+            reverse=True,
+        )
+        per_page: Counter[str] = Counter()
+        seen: set[tuple[str, str]] = set()
+        matches: list[Match] = []
+        for match in ranked:
+            if match.score < min_score or len(matches) == limit:
+                break
+            content = (match.passage.url, match.passage.text)
+            if content in seen:
+                continue
+            seen.add(content)
+            per_page[match.passage.url] += 1
+            if per_page[match.passage.url] <= _MAX_PER_PAGE:
+                matches.append(match)
+        return matches
+
+    def page_text(self, url: str) -> str:
+        """Return the indexed text of a page, or an empty string."""
+        parts = (
+            f"## {p.heading}\n{p.text}" if p.heading else p.text
+            for p in self._passages
+            if p.url.rstrip("/") == url.strip().rstrip("/")
+        )
+        return "\n\n".join(dict.fromkeys(parts))
+
+    def _lacks_guide(self) -> bool:
+        """Return whether the guide should be in the index but is not."""
+        return get_connection() is not None and not any(
+            passage.url.startswith(_GUIDE_URL) for passage in self._passages
+        )
+
+    async def refresh(self, *, guide_only: bool = False) -> None:
+        """Read the pages, embed the passages that changed, and save the result.
+
+        `guide_only` skips the official pages, which then stay as they are.
+        """
+        guide = await _read_guide_pages()
+        official = [] if guide_only else await _read_official_pages()
+        pages = _without_boilerplate(official) + guide
+        if not pages:
+            raise RuntimeError("no page could be read")
+        passages = _passages_of(pages, datetime.now(UTC))
+        # Keep the earlier passages of pages that could not be read this time.
+        read = {page.url for page in pages}
+        passages += [p for p in self._passages if p.url not in read]
+
+        missing = [p for p in passages if p.key not in self._vectors]
+        for start in range(0, len(missing), _BATCH_SIZE):
+            batch = missing[start : start + _BATCH_SIZE]
+            vectors = await _embed(
+                [p.search_text for p in batch], _EMBED_TIMEOUT_SECONDS
+            )
+            self._vectors |= {p.key: v for p, v in zip(batch, vectors, strict=True)}
+            if get_settings().openai_base_url:
+                await asyncio.sleep(_RELAY_PAUSE_SECONDS)
+        self.replace(passages, self._vectors)
+        logger.info(
+            "indexed %d passages from %d pages, %d of them new",
+            len(self._passages),
+            len(pages),
+            len(missing),
+        )
+        await self._save()
+
+    async def _save(self) -> None:
+        """Replace the copy in PostgreSQL, if a database is configured."""
+        pool = database_pool()
+        if pool is None:
+            return
+        rows = [
+            (
+                *(p.key, p.url, p.title, p.heading, p.text, p.read_at, p.topic),
+                list(vector),
+            )
+            for p in self._passages
+            if (vector := self._vectors[p.key])
+        ]
+        async with pool.connection() as conn, conn.transaction():
+            await conn.execute("DELETE FROM agent_memory.campus_passages")
+            async with conn.cursor() as cursor:
+                await cursor.executemany(
+                    "INSERT INTO agent_memory.campus_passages "
+                    "(key, url, title, heading, body, read_at, topic, embedding) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s::real[]) "
+                    "ON CONFLICT (key) DO NOTHING",
+                    rows,
+                )
+
+    async def load(self) -> None:
+        """Load the copy in PostgreSQL, if there is one."""
+        pool = database_pool()
+        if pool is None:
+            return
+        async with pool.connection() as conn:
+            cursor = await conn.execute("SELECT * FROM agent_memory.campus_passages")
+            rows = await cursor.fetchall()
+        # Skip vectors of another size, which an earlier version may have stored.
+        rows = [row for row in rows if len(row["embedding"]) == _EMBED_DIMS]
+        passages = {
+            row["key"]: Passage(
+                row["url"],
+                row["title"],
+                row["heading"],
+                row["body"],
+                row["read_at"],
+                row["topic"],
+            )
+            for row in rows
+        }
+        vectors = {row["key"]: array("f", row["embedding"]) for row in rows}
+        # Recompute the keys in case the way they are built has changed.
+        self.replace(
+            passages.values(), {p.key: vectors[key] for key, p in passages.items()}
+        )
+
+    def _time_to_refresh(self) -> timedelta:
+        """Return the time until the pages are a day old."""
+        if self.read_at is None:
+            return timedelta()
+        return self.read_at + REFRESH_INTERVAL - datetime.now(UTC)
+
+    async def keep_current(self) -> None:
+        """Load the index, then read the pages again whenever they are a day old.
+
+        The guide comes from the MCP server, which can be down while the official
+        pages are available. A missing guide is therefore retried on its own.
+        """
+        try:
+            await self.load()
+        except Exception:
+            logger.warning("cannot load the saved page index", exc_info=True)
+        while True:
+            stale = self._time_to_refresh() <= timedelta()
+            if stale or self._lacks_guide():
+                try:
+                    await self.refresh(guide_only=not stale)
+                except Exception:
+                    logger.warning("cannot refresh the page index", exc_info=True)
+            delay = self._time_to_refresh()
+            if delay <= timedelta() or self._lacks_guide():
+                delay = _RETRY_DELAY
+            await _wait(delay.total_seconds())
+
+
+_index = PageIndex()
+_task: asyncio.Task[None] | None = None
+
+
+def page_index() -> PageIndex:
+    """Return the shared index."""
+    return _index
+
+
+def start_indexing() -> None:
+    """Start keeping the index current, unless it is turned off.
+
+    Embeddings require OPENAI_API_KEY. Without the index, questions about campus
+    life use the guide tools of the MCP server.
+    """
+    global _task
+    settings = get_settings()
+    if settings.index_pages and settings.openai_api_key and _task is None:
+        _task = asyncio.create_task(_index.keep_current())
+
+
+async def stop_indexing() -> None:
+    """Stop keeping the index current."""
+    global _task
+    task, _task = _task, None
+    if task is not None:
+        task.cancel()
+        await asyncio.wait([task])
