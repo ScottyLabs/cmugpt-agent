@@ -13,6 +13,7 @@ from typing import Any
 from langchain_core.messages import ToolCall, ToolMessage
 from langchain_core.tools import BaseTool, ToolException
 
+from . import tool_cache
 from .guards import strip_block_markers
 from .maps.inference import SHOW_MAP_TOOL_NAME
 from .memory import FORGET_TOOL, is_internal_memory_tool
@@ -105,12 +106,25 @@ async def _request_data(tool: BaseTool, call: ToolCall) -> str | None:
     return text
 
 
+async def _get_data(tool: BaseTool | None, call: ToolCall) -> str | None:
+    """Return a recent or new result, or an older one if the call fails."""
+    name, arguments = call["name"], call["args"]
+    if tool is None:
+        logger.warning("tool %s is not available", name)
+        return None
+    if (saved := tool_cache.fresh(name, arguments)) is not None:
+        return saved
+    result = await _request_data(tool, call)
+    if result is None:
+        return tool_cache.fallback(name, arguments)
+    tool_cache.store(name, arguments, result)
+    return result
+
+
 async def _run_data_tool(tool: BaseTool | None, call: ToolCall) -> ToolOutcome:
     """Run a data tool and wrap its result as untrusted data."""
     name = call["name"]
-    if tool is None:
-        logger.warning("tool %s is not available", name)
-    result = await _request_data(tool, call) if tool is not None else None
+    result = await _get_data(tool, call)
     # Remove block markers so that a result cannot end the untrusted block early.
     shown = strip_block_markers(_failure_notice(name) if result is None else result)
     if len(shown) > _RESULT_MAX_CHARS:

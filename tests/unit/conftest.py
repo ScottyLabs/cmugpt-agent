@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 import uvicorn
 
-from cmugpt import openai_api
+from cmugpt import openai_api, tool_cache
 from cmugpt.knowledge import index
 
 
@@ -24,10 +24,12 @@ def _offline(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """
     monkeypatch.setenv("OPENAI_API_KEY", "")
     monkeypatch.setenv("MCP_SERVER_URL", "")
+    monkeypatch.setenv("ANSWER_CHECK_RATE", "0")
     monkeypatch.setenv("TOKEN_USAGE_DB", str(tmp_path / "usage.sqlite3"))
     monkeypatch.setattr(index, "_index", index.PageIndex())
     # The client of an earlier test belongs to an event loop that is now closed.
     monkeypatch.setattr(openai_api, "_client", None)
+    tool_cache.clear()
 
 
 def _free_port() -> int:

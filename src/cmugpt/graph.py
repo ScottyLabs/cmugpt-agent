@@ -35,6 +35,7 @@ from langchain_core.messages import (
     AnyMessage,
     HumanMessage,
     SystemMessage,
+    ToolMessage,
 )
 from langchain_core.tools import BaseTool
 from langchain_openai import ChatOpenAI
@@ -43,6 +44,7 @@ from langgraph.graph.message import add_messages
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import StreamWriter
 
+from .answer_check import check_answer, is_sampled
 from .background import spawn
 from .guards import (
     REFUSAL_TEXT,
@@ -85,12 +87,14 @@ class AgentState(TypedDict):
 
     messages: Annotated[list[AnyMessage], add_messages]
     query: str
+    model: str
     # Owner of the memory namespace and the daily token budget for this run.
     user_id: str | None
     # Date, memory, and CMU pages, and the position in `messages` where they belong.
     turn_context: str
     context_index: int
-    # Links in the CMU pages of the context.
+    # The part of the context that answers are checked against, and its links.
+    context_data: str
     page_urls: list[str]
     # Data tool calls, including the tools that display a map.
     tool_invocations: Annotated[list[dict[str, Any]], operator.add]
@@ -283,6 +287,31 @@ def _build_tools_node(tools: list[BaseTool], cleared: asyncio.Event | None) -> _
     return tools_node
 
 
+def _check_sampled_answer(state: AgentState, response: AgentResponse) -> None:
+    """Start the background check if this answer is in the sample.
+
+    Answers without campus data are skipped, because there is nothing to compare
+    them with. The user's memory is not part of the data that is sent.
+    """
+    if not response.services_used or not is_sampled():
+        return
+    results = [
+        _message_text(message)
+        for message in state["messages"]
+        if isinstance(message, ToolMessage)
+    ]
+    spawn(
+        "answer check",
+        check_answer(
+            state["query"],
+            response.response_text,
+            "\n\n".join([state["context_data"], *results]),
+            model=state["model"],
+            tools=response.services_used,
+        ),
+    )
+
+
 async def _postprocess_node(state: AgentState, writer: StreamWriter) -> dict[str, Any]:
     """Check the final answer and emit the closing events."""
     invocations = state["tool_invocations"]
@@ -317,6 +346,7 @@ async def _postprocess_node(state: AgentState, writer: StreamWriter) -> dict[str
         response_text=text,
         cmu_maps=cmu_maps,
     )
+    _check_sampled_answer(state, response)
     payload = response.model_dump()
     writer({"event": "done", "data": payload})
     return {"response_payload": payload}
@@ -332,7 +362,11 @@ def _build_context_node(plan: TurnPlan) -> _Node:
             state["query"],
             search_pages=plan.search_pages,
         )
-        return {"turn_context": context.text, "page_urls": context.page_urls}
+        return {
+            "turn_context": context.text,
+            "context_data": context.data,
+            "page_urls": context.page_urls,
+        }
 
     return context_node
 
@@ -376,6 +410,7 @@ def _initial_state(
     user_input: UserInput,
     message_history: list[dict[str, str]] | None,
     plan: TurnPlan,
+    model: str,
     disabled_tools: list[str] | None = None,
 ) -> AgentState:
     """Build the initial graph state for a request."""
@@ -389,8 +424,10 @@ def _initial_state(
     return AgentState(
         messages=[*messages, HumanMessage(content=user_input.query)],
         query=user_input.query,
+        model=model,
         user_id=user_input.user_id,
         turn_context="",
+        context_data="",
         page_urls=[],
         context_index=len(messages),
         tool_invocations=[],
@@ -446,7 +483,7 @@ async def stream_agent_response(
     )
     graph = build_graph(client, plan, cleared=cleared)
     async for chunk in graph.astream(
-        _initial_state(user_input, message_history, plan, disabled_tools),
+        _initial_state(user_input, message_history, plan, model, disabled_tools),
         {"recursion_limit": _RECURSION_LIMIT},
         stream_mode="custom",
     ):

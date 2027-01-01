@@ -135,6 +135,8 @@ class TurnContext:
     """The message with the information that changes between turns."""
 
     text: str
+    # The part of the text that answers are checked against: the date and the CMU pages, without the user's memory.
+    data: str
     # Links in the CMU pages.
     page_urls: list[str]
 
@@ -175,5 +177,6 @@ async def build_turn_context(
     )
     return TurnContext(
         text="\n\n".join(part for part in (date, memory, pages) if part),
+        data="\n\n".join(part for part in (date, pages) if part),
         page_urls=page_urls,
     )

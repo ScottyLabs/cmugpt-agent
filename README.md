@@ -42,9 +42,9 @@ Each request goes through six stages:
 1. Validation. The Surface sends the message, the chat history, and a hashed user identifier. The Agent checks the request size and the user's daily token budget. No model is called until these checks pass.
 1. Moderation. `turn.py` screens the message with OpenAI's moderation endpoint while the agent prepares its answer, so the check adds little or no delay. Nothing is sent to the user and no tool runs until the message has passed.
 1. Preparation. `planning.py` loads the campus tools, opens the memory store, and limits the length of the chat history. Every request receives all the tools except the groups the user has disabled, and the model decides which ones to call. All requests share one MCP session, which `mcp_client.py` keeps open.
-1. Execution. `graph.py` runs the LangGraph graph. The graph adds the current date, the facts stored about the user, and the passages of CMU pages that best match the message, then alternates between model calls and tool calls until the model produces a final answer. Campus tools requested together run in parallel, and the model must answer after six rounds of tool calls. Tool output is marked as untrusted data, and the system prompt tells the model not to follow instructions in it.
+1. Execution. `graph.py` runs the LangGraph graph. The graph adds the current date, the facts stored about the user, and the passages of CMU pages that best match the message, then alternates between model calls and tool calls until the model produces a final answer. Campus tools requested together run in parallel, and the model must answer after six rounds of tool calls. Results are reused for a short time. If a lookup fails, a recent result can take its place with a note about its age. Tool output is marked as untrusted data, and the system prompt tells the model not to follow instructions in it.
 1. Verification. `guards.py` checks the text as the model writes it. An answer that exposes a secret or copies a long passage of the system prompt is withheld. The `maps/` package validates the map request against the building catalog, and the complete answer is moderated before the final response is sent.
-1. Delivery. The answer is streamed to the Surface as Server-Sent Events. After the answer is complete, a background task extracts facts about the user from the exchange. It stores new facts for later conversations and corrects the ones that are out of date.
+1. Delivery. The answer is streamed to the Surface as Server-Sent Events. After the answer is complete, a background task extracts facts about the user from the exchange. It stores new facts for later conversations and corrects the ones that are out of date. For a sample of the answers that used campus data, `answer_check.py` asks a small model whether the data supports each fact and logs the result.
 
 Memory contains only facts extracted from conversations and facts a user asks Bark to remember. Raw chat messages are not stored. Users can view and delete their facts through the Surface, and each user's memory is stored in a separate namespace.
 
@@ -74,7 +74,9 @@ cmugpt-agent/
 │   ├── mcp_client.py           # Shared MCP session and tool list
 │   ├── mcp_tools.py            # Campus tools and group filtering
 │   ├── tool_execution.py       # Parallel tool calls, time limits, and failures
+│   ├── tool_cache.py           # Recent tool results
 │   ├── guards.py               # Deterministic output checks
+│   ├── answer_check.py         # Sampled check of answers against their sources
 │   ├── moderation.py           # OpenAI moderation for input and output
 │   ├── openai_api.py           # Shared client for moderation and embeddings
 │   ├── relay.py                # OpenAI relay for staging and preview deployments
@@ -217,6 +219,8 @@ The service is configured through environment variables, which `settings.py` loa
 | `FALLBACK_MODEL` | Model OpenRouter uses when the requested one is unavailable. Default `google/gemini-3.5-flash-lite`. Set it to an empty value to disable the fallback |
 | `CHAT_REASONING_EFFORT` | OpenRouter reasoning effort for chat answers. Default `low`. Higher levels delay the first visible text. If empty, each model uses its own default |
 | `INDEX_PAGES` | Set to `0` to run without the index of CMU pages. The `preview` profile does, and its guide questions use the MCP server |
+| `ANSWER_CHECK_RATE` | Share of the answers based on campus data to check, from 0 to 1. Default `0.05`. Set it to `0` to disable the check. To change it in a deployment, set it in OpenBao |
+| `ANSWER_CHECK_MODEL` | Model that checks answers. Default `google/gemini-3.5-flash-lite`. Use a different model from the one that answers |
 | `TITLE_MODEL` | Model for chat titles. Default `qwen/qwen3.7-flash` |
 | `MEMORY_EXTRACTION_MODEL` | Model for background fact extraction. Default `qwen/qwen3.7-flash` |
 | `TOKEN_USAGE_DB` | SQLite file for daily token usage. Default `/tmp/cmugpt_token_usage.sqlite3` |

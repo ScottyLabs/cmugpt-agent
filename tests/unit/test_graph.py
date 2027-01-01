@@ -91,7 +91,9 @@ async def run(
 ) -> tuple[str, dict[str, Any], list[tuple[str, Any]]]:
     """Run the graph and return the streamed text, the response, and the events."""
     plan = TurnPlan(tools, None, campus_data_available=True)
-    state = graph._initial_state(UserInput(query="hi", user_id=user_id), None, plan)
+    state = graph._initial_state(
+        UserInput(query="hi", user_id=user_id), None, plan, "test-model"
+    )
     compiled = graph.build_graph(cast(ChatOpenAI, model), plan)
     events = [
         (chunk["event"], chunk["data"])
@@ -246,6 +248,7 @@ async def test_turn_context_has_the_date_and_memory() -> None:
     assert "Thursday, December 31, 2026, 11:30 PM" in context.text
     assert "Is vegetarian" in context.text
     # Answers are checked against this part, which must not have personal facts.
+    assert "Is vegetarian" not in context.data
 
 
 async def test_turn_context_survives_a_stalled_store(

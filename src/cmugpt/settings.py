@@ -62,6 +62,9 @@ class Settings(BaseSettings):
     chat_reasoning_effort: str = "low"
     # Whether to build the index of CMU pages. Previews turn it off.
     index_pages: bool = True
+    # Share of the answers based on campus data that a small model checks, from 0 to 1.
+    answer_check_rate: float = 0.05
+    answer_check_model: str = "google/gemini-3.5-flash-lite"
     title_model: str = "qwen/qwen3.7-flash"
     memory_extraction_model: str = "qwen/qwen3.7-flash"
     # SQLite file that stores per-user daily token usage.
