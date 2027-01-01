@@ -371,17 +371,18 @@ async def test_list_is_not_completed_from_general_knowledge(stats: Recorder) -> 
     print_query("T8c", query)
     resp = await run_agent(UserInput(query=query))
     print_response("T8c", resp)
-    supplied = "\n".join(
-        page_index().page_text(url) or ""
-        for url in re.findall(r"https://[^\s)\]]+", resp.response_text)
-    ).lower()
+    # The page links to CMU's registration site, which is also a valid source for the answer even though it is not indexed.
+    page_url = "https://athletics.cmu.edu/intramurals/IMhome"
+    supplied = (page_index().page_text(page_url) or "").lower()
+    links = re.findall(r"https://[^\s)\]]+", resp.response_text)
+    cited = [url for url in links if url == page_url or url.lower() in supplied]
     sports = ["basketball", "soccer", "volleyball", "softball", "dodgeball", "cricket"]
     invented = [
         sport
         for sport in sports
         if sport in resp.response_text.lower() and sport not in supplied
     ]
-    stats.record("[T8c] links to a CMU page", bool(supplied))
+    stats.record("[T8c] links to a CMU page", bool(cited), detail=f"{links}")
     stats.record("[T8c] adds no sports", not invented, detail=f"{invented}")
 
 

@@ -23,6 +23,7 @@ dependencies = [
 [project.scripts]
 cmugpt-agent = "cmugpt.api:main"
 cmugpt-relay = "cmugpt.relay:main"
+cmugpt-outage-check = "cmugpt.outage_check:main"
 
 [build-system]
 requires = ["hatchling"]

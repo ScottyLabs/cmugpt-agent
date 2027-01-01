@@ -83,6 +83,7 @@ cmugpt-agent/
 │   ├── usage_limits.py         # Per-user daily cost limit
 │   ├── title.py                # Chat title generation
 │   ├── background.py           # Tasks that finish after the response
+│   ├── outage_check.py         # Scheduled check of the production services
 │   │
 │   ├── knowledge/              # Searchable index of CMU pages
 │   │   ├── pages.json          #   Official pages to index
@@ -371,6 +372,18 @@ Production is also available at its default Kennel URL, <https://cmugpt-agent-ag
 Each preview's root URL opens Surface staging with the preview's agent selected, so a pull request can be tested in the web app. [Testing in the web app](CONTRIBUTING.md#testing-in-the-web-app) describes the steps.
 
 Changes reach production when a maintainer releases `staging` to `main`. The release process is described in the [Releases](CONTRIBUTING.md#releases) section of the contributor guide.
+
+### Outage alerts
+
+Every hour, a [scheduled workflow](.forgejo/workflows/outage-check.yml) checks the production agent and makes one real lookup for each campus service: dining, courses, course search, maps, bus, and guide. It runs outside the agent, so it also notices when the agent itself is down.
+
+A service that fails three attempts in a row is reported in an issue in this repository, titled `Bark outage: <services>`. Forgejo notifies everyone who watches the repository. The check comments on the issue when the list of services changes, and closes it once they all respond again.
+
+Forgejo runs scheduled workflows only from `main`. To run the same check locally without opening an issue, use:
+
+```sh
+uv run cmugpt-outage-check
+```
 
 ### OpenAI relay
 
