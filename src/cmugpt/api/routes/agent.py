@@ -1,6 +1,5 @@
 """Chat endpoints: the complete reply, the streamed reply, and chat titles."""
 
-import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator, Mapping
@@ -16,8 +15,8 @@ from cmugpt.memory import is_valid_user_id
 from cmugpt.schema import UserInput
 from cmugpt.settings import get_settings
 from cmugpt.title import generate_chat_title
-from cmugpt.token_limits import DailyTokenLimitError, ensure_within_daily_limit
 from cmugpt.turn import run_turn, stream_turn
+from cmugpt.usage_limits import DailyLimitError, ensure_within_daily_limit
 
 from ..deps import read_json_object, require_shared_secret
 
@@ -159,14 +158,14 @@ def _parse_request(
 
 
 async def _enforce_daily_limit(user_id: str | None) -> None:
-    """Raise HTTP 429 if the user has exhausted the daily token budget.
+    """Raise HTTP 429 if the user has reached the daily usage limit.
 
     Call this before any model call or streaming response. The HTTP status
     cannot change once the response headers have been sent.
     """
     try:
-        await asyncio.to_thread(ensure_within_daily_limit, user_id)
-    except DailyTokenLimitError as exc:
+        await ensure_within_daily_limit(user_id)
+    except DailyLimitError as exc:
         raise HTTPException(
             status_code=HTTPStatus.TOO_MANY_REQUESTS,
             detail=str(exc),
@@ -202,12 +201,14 @@ async def agent_title(request: Request) -> JSONResponse:
     """Generate a short chat title from the chat's first user message.
 
     Returns ``{"title": null}`` if generation fails, so the caller can keep its
-    placeholder title.
+    placeholder title. The optional ``user_id`` selects the daily usage limit
+    that the title call is checked and recorded against. Without it, the call
+    is checked against the shared anonymous limit and not recorded.
     """
     # The fields are validated like those of a chat request.
     user_input, *_ = _parse_request(await read_json_object(request))
     await _enforce_daily_limit(user_input.user_id)
-    title = await generate_chat_title(user_input.query)
+    title = await generate_chat_title(user_input.query, user_id=user_input.user_id)
     return JSONResponse(content={"title": title}, status_code=HTTPStatus.OK)
 
 
@@ -228,7 +229,7 @@ async def agent_respond_stream(request: Request) -> StreamingResponse:
         event: done   data: <full AgentResponse JSON>
         event: error  data: {"error": "...", "detail": "..."}
     """
-    # Validate the request and check the token budget before streaming begins.
+    # Validate the request and check the usage limit before streaming begins.
     # The HTTP status cannot change once the response headers have been sent.
     user_input, model, message_history, disabled_tools = _parse_request(
         await read_json_object(request)

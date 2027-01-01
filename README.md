@@ -11,7 +11,7 @@ Bark has two services:
 - The Surface ([cmugpt-surface](https://git.cmu.dev/ScottyLabs/cmugpt-surface)) is the web application and its server. It authenticates users, stores chats, and forwards each message to the Agent.
 - The Agent (this repository) answers each message. It runs a LangGraph agent that calls models through OpenRouter and uses the campus tools the question needs. The checked answer is streamed back to the Surface.
 
-Campus data comes from the CMU MCP server ([mcp-server](https://git.cmu.dev/ScottyLabs/mcp-server)), which provides tools for maps, courses, dining, the student guide, and PRT buses over the Model Context Protocol. The Agent also keeps its own searchable index of the student guide and about 85 official CMU pages. OpenAI provides the embeddings for memory and page search, and the moderation endpoint. User memory and the page index are stored in PostgreSQL, which needs the pgvector extension.
+Campus data comes from the CMU MCP server ([mcp-server](https://git.cmu.dev/ScottyLabs/mcp-server)), which provides tools for maps, courses, dining, the student guide, and PRT buses over the Model Context Protocol. The Agent also keeps its own searchable index of the student guide and about 85 official CMU pages. OpenAI provides the embeddings for memory and page search, and the moderation endpoint. User memory, the page index, and the daily cost of each user are stored in PostgreSQL, which needs the pgvector extension.
 
 ```mermaid
 flowchart TB
@@ -21,7 +21,7 @@ flowchart TB
     openrouter["OpenRouter<br/>language models"]
     mcp["CMU MCP server<br/>campus data tools"]
     openai["OpenAI<br/>embeddings, moderation"]
-    postgres["PostgreSQL<br/>user memory, page index"]
+    postgres["PostgreSQL<br/>user memory, page index, usage"]
     pages["Student guide and<br/>official CMU pages"]
 
     browser -->|chat| surface
@@ -39,7 +39,7 @@ flowchart TB
 
 Each request goes through six stages:
 
-1. Validation. The Surface sends the message, the chat history, and a hashed user identifier. The Agent checks the request size and the user's daily token budget. No model is called until these checks pass.
+1. Validation. The Surface sends the message, the chat history, and a hashed user identifier. The Agent checks the request size and how much the user has spent today. No model is called until these checks pass.
 1. Moderation. `turn.py` screens the message with OpenAI's moderation endpoint while the agent prepares its answer, so the check adds little or no delay. Nothing is sent to the user and no tool runs until the message has passed.
 1. Preparation. `planning.py` loads the campus tools, opens the memory store, and limits the length of the chat history. Every request receives all the tools except the groups the user has disabled, and the model decides which ones to call. All requests share one MCP session, which `mcp_client.py` keeps open.
 1. Execution. `graph.py` runs the LangGraph graph. The graph adds the current date, the facts stored about the user, and the passages of CMU pages that best match the message, then alternates between model calls and tool calls until the model produces a final answer. Campus tools requested together run in parallel, and the model must answer after six rounds of tool calls. Results are reused for a short time. If a lookup fails, a recent result can take its place with a note about its age. Tool output is marked as untrusted data, and the system prompt tells the model not to follow instructions in it.
@@ -80,7 +80,7 @@ cmugpt-agent/
 │   ├── moderation.py           # OpenAI moderation for input and output
 │   ├── openai_api.py           # Shared client for moderation and embeddings
 │   ├── relay.py                # OpenAI relay for staging and preview deployments
-│   ├── token_limits.py         # Per-user daily token budget (SQLite)
+│   ├── usage_limits.py         # Per-user daily cost limit
 │   ├── title.py                # Chat title generation
 │   ├── background.py           # Tasks that finish after the response
 │   │
@@ -205,25 +205,25 @@ The service is configured through environment variables, which `settings.py` loa
 | `OPENAI_BASE_URL` | Base URL for embedding and moderation requests. If unset, requests go directly to OpenAI. The `staging` and `preview` profiles set it to the production relay |
 | `OPENAI_RELAY_TOKEN` | Token that staging and preview deployments use to authenticate with the relay. Only the `prod` profile sets it. If unset, the relay forwards no requests |
 | `RELAY_REQUESTS_PER_MINUTE` | Requests the relay forwards per minute, across all clients. Default `60`. Deployments use the default, because `secretspec.toml` does not declare it |
-| `DATABASE_URL` | PostgreSQL connection string. If unset, memory and the page index are stored in RAM and cleared when the service restarts |
+| `DATABASE_URL` | PostgreSQL connection string. If unset, memory, the page index, and usage are stored in RAM and cleared when the service restarts |
 | `MCP_SERVER_URL` | Base URL of the CMU MCP server, including the `/mcp` path. Required for campus data. If unset, the agent answers without campus tools |
 | `AGENT_SHARED_SECRET` | Bearer token the Surface sends with every request. If unset, `/agent/*` and `/memory/*` return HTTP 503 |
 | `AGENT_ALLOW_UNAUTHENTICATED` | Set to `1` to accept requests without `AGENT_SHARED_SECRET`. For local development only. The service does not start in production with this set |
-| `ALLOWED_MODELS` | Comma-separated OpenRouter models a request may name. Other models are rejected with HTTP 400. Defaults to the Surface's model list and must be updated with it |
+| `ALLOWED_MODELS` | Comma-separated OpenRouter models a request may name. Other models are rejected with HTTP 400. Defaults to the Surface's model list and the models of its previous version. Update it with that list, and deploy the Agent first when a model is added |
 | `AGENT_ENV` | Set to `production` to require `DATABASE_URL` and an `AGENT_SHARED_SECRET` of at least 32 characters at startup. The `prod`, `staging`, and `preview` profiles of `secretspec.toml` set it |
 | `ALLOWED_ORIGINS` | Comma-separated browser origins allowed by CORS. Default `https://cmugpt.com` |
 | `PORT` | Listening port. Default `5055` |
 | `APP_URL` | Public URL of the deployment. Kennel sets it, and pull request previews use it to build their link to Surface staging |
 | `COMMIT_HASH` | Commit of the deployed build. Kennel sets it, and `/api/health` reports it |
-| `DEFAULT_MODEL` | Model for requests that do not name one. Default `openai/gpt-5.6-luna` |
-| `FALLBACK_MODEL` | Model OpenRouter uses when the requested one is unavailable. Default `google/gemini-3.5-flash-lite`. Set it to an empty value to disable the fallback |
+| `DEFAULT_MODEL` | Model for requests that do not name one. Default `openai/gpt-6-luna` |
+| `FALLBACK_MODEL` | Model OpenRouter uses when the requested one is unavailable. Default `meta/muse-ember-1.1`. Set it to an empty value to disable the fallback |
 | `CHAT_REASONING_EFFORT` | OpenRouter reasoning effort for chat answers. Default `low`. Higher levels delay the first visible text. If empty, each model uses its own default |
 | `INDEX_PAGES` | Set to `0` to run without the index of CMU pages. The `preview` profile does, and its guide questions use the MCP server |
+| `DAILY_COST_LIMIT_USD` | Model cost each user can reach per day, in US dollars. Default `0.05`. To change it in a deployment, set it in OpenBao |
 | `ANSWER_CHECK_RATE` | Share of the answers based on campus data to check, from 0 to 1. Default `0.05`. Set it to `0` to disable the check. To change it in a deployment, set it in OpenBao |
-| `ANSWER_CHECK_MODEL` | Model that checks answers. Default `google/gemini-3.5-flash-lite`. Use a different model from the one that answers |
+| `ANSWER_CHECK_MODEL` | Model that checks answers. Default `meta/muse-ember-1.1`. Use a different model from the one that answers |
 | `TITLE_MODEL` | Model for chat titles. Default `qwen/qwen3.7-flash` |
 | `MEMORY_EXTRACTION_MODEL` | Model for background fact extraction. Default `qwen/qwen3.7-flash` |
-| `TOKEN_USAGE_DB` | SQLite file for daily token usage. Default `/tmp/cmugpt_token_usage.sqlite3` |
 | `CMU_MAPS_URL` | Address of CMU Maps, used to build map links. Default `https://cmumaps.com`. It must match `CMU_MAPS_ORIGIN` in the Surface, which rejects other addresses |
 
 Production does not use a `.env` file. Its `AGENT_SHARED_SECRET` is set so that only the Surface can call the service (see [Deployment](#deployment)).
@@ -300,14 +300,16 @@ Request fields for `/agent/respond` and `/agent/respond/stream`:
 | Field | Description |
 | -- | -- |
 | `query` | The user's message. Required, up to 8,000 characters |
-| `user_id` | Identifies the user for memory and the token budget. The Surface sends a hash of the authenticated user |
+| `user_id` | Identifies the user for memory and the daily limit. The Surface sends a hash of the authenticated user |
 | `message_history` | Earlier messages as `{"role", "content"}` objects. The most recent ones are used, up to 40 messages and 60,000 characters in total. Each message is cut off after 8,000 characters |
 | `model` | OpenRouter model identifier. Must be in `ALLOWED_MODELS`. If omitted, `DEFAULT_MODEL` is used |
 | `disabled_tools` | Tool groups the user has disabled: `maps`, `courses`, `eats`, `guide`, `bus` |
 
 The streaming endpoint sends several types of events. `status` events report progress while tools run, and `delta` events carry the answer text as it is generated. A `map` event is sent when the answer includes a campus map, and a `memory` event when a fact is saved or removed. The stream ends with a `done` event that contains the complete response, or with an `error` event if the request fails.
 
-Each user can use up to one million tokens per day. Once the limit is reached, requests return HTTP 429.
+Most of the input is the system prompt and the tool list, which are the same for every user. `graph.py` marks where they end so that the model provider can reuse them at a tenth of the price. Put anything that changes between requests after them, in the context message.
+
+Each user can spend up to `DAILY_COST_LIMIT_USD` per day, based on the cost that OpenRouter reports for each model call. At $0.05, that is about 140 messages with the default model and about 50 with the most expensive one the Surface offers. Once the limit is reached, requests return HTTP 429 until midnight in Pittsburgh.
 
 ## Campus pages
 

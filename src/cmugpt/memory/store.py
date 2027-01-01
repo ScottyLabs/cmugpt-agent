@@ -168,7 +168,7 @@ async def ensure_store() -> BaseStore:
 def database_pool() -> Any:
     """Return the PostgreSQL connection pool, or None without a database.
 
-    The page index uses the same pool as the memory store.
+    The usage limit and the page index use the same pool as the memory store.
     """
     return getattr(_store, "conn", None) if _pg_cm is not None else None
 
@@ -294,6 +294,13 @@ async def _setup_postgres_store(store: Any, db_url: str) -> None:
             await asyncio.sleep(0.1)
         try:
             await store.setup()
+            # Cost of each user's requests today (see usage_limits.py).
+            await conn.execute(
+                "CREATE TABLE IF NOT EXISTS agent_memory.daily_usage ("
+                "day date NOT NULL, user_id text NOT NULL, "
+                "cost_usd double precision NOT NULL, "
+                "PRIMARY KEY (day, user_id))"
+            )
             # Passages of campus pages (see knowledge/index.py).
             await conn.execute(
                 "CREATE TABLE IF NOT EXISTS agent_memory.campus_passages ("

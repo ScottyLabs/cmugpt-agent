@@ -5,7 +5,6 @@ import contextlib
 import socket
 from collections.abc import AsyncGenerator, Callable
 from contextlib import AbstractAsyncContextManager
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -16,7 +15,7 @@ from cmugpt.knowledge import index
 
 
 @pytest.fixture(autouse=True)
-def _offline(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def _offline(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep every test off the network and independent of earlier tests.
 
     The keys in a developer's .env file would otherwise start real requests, for
@@ -25,7 +24,6 @@ def _offline(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", "")
     monkeypatch.setenv("MCP_SERVER_URL", "")
     monkeypatch.setenv("ANSWER_CHECK_RATE", "0")
-    monkeypatch.setenv("TOKEN_USAGE_DB", str(tmp_path / "usage.sqlite3"))
     monkeypatch.setattr(index, "_index", index.PageIndex())
     # The client of an earlier test belongs to an event loop that is now closed.
     monkeypatch.setattr(openai_api, "_client", None)

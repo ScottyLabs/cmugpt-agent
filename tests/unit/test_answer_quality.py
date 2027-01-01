@@ -1,13 +1,14 @@
-"""Unit tests for the answer check and the result cache."""
+"""Unit tests for the answer check, the result cache, and the reported cost."""
 
 import logging
 from typing import Any
 
 import pytest
-from langchain_core.messages import AIMessage, ToolCall
+from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolCall
 from langchain_core.tools import StructuredTool, ToolException
 
 from cmugpt import answer_check, tool_cache
+from cmugpt.llm import chat_model, reported_cost
 from cmugpt.tool_execution import run_tool_calls
 
 
@@ -107,3 +108,26 @@ async def test_cache_keeps_a_limited_number_of_results() -> None:
         tool_cache.store("eats_a", {"n": number}, "x")
     assert len(tool_cache._results) == tool_cache._MAX_RESULTS
     assert tool_cache.fresh("eats_a", {"n": 0}) is None
+
+
+def test_cost_of_a_streamed_reply_is_kept() -> None:
+    model = chat_model("test/model", stream_usage=True)
+    chunk = {
+        "choices": [],
+        "usage": {
+            "prompt_tokens": 10,
+            "completion_tokens": 2,
+            "total_tokens": 12,
+            "cost": 0.0004,
+        },
+    }
+    usage = model._convert_chunk_to_generation_chunk(chunk, AIMessageChunk, None)
+    assert usage is not None
+    reply = AIMessageChunk(content="Hi") + usage.message
+    assert reported_cost(reply) == 0.0004
+    assert reported_cost(AIMessage(content="Hi")) == 0.0
+
+
+def test_reply_length_is_limited() -> None:
+    payload = chat_model("test/model")._get_request_payload([HumanMessage("Hi")])
+    assert payload["max_completion_tokens"] == 8_000

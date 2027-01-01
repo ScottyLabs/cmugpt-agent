@@ -55,14 +55,14 @@ from .guards import (
     is_flagrant_injection,
 )
 from .knowledge import SEARCH_PAGES_TOOL_NAME
-from .llm import chat_model, reported_tokens
+from .llm import chat_model, reported_cost, reported_tokens
 from .maps.inference import SHOW_MAP_TOOL_NAME, requested_map
 from .planning import TurnPlan, build_turn_context, plan_turn, sanitize_history
 from .prompts import PROTECTED_RULES, build_system_prompt
 from .schema import ActionType, AgentResponse, CmuMaps, Thought, UserInput
 from .settings import get_settings
-from .token_limits import record_usage
 from .tool_execution import run_tool_calls
+from .usage_limits import record_cost
 
 logger = logging.getLogger(__name__)
 
@@ -88,7 +88,7 @@ class AgentState(TypedDict):
     messages: Annotated[list[AnyMessage], add_messages]
     query: str
     model: str
-    # Owner of the memory namespace and the daily token budget for this run.
+    # Owner of the memory namespace and the daily usage limit for this run.
     user_id: str | None
     # Date, memory, and CMU pages, and the position in `messages` where they belong.
     turn_context: str
@@ -134,30 +134,40 @@ def _message_text(message: AnyMessage | AIMessageChunk | None) -> str:
     return "".join(parts)
 
 
+# Most recent cost per token, used to estimate the cost of stopped answers.
+# It starts at the rate of a typical request to the default model.
+_cost_per_token = {"latest": 3e-8}
+
+
 def _record_pass_usage(
     state: AgentState, messages: list[AnyMessage], gathered: AIMessageChunk | None
 ) -> None:
-    """Record the tokens of one model pass against the user's budget and log them.
+    """Record the cost of one model pass against the user's daily limit and log it.
 
-    The provider reports no usage when the user stops an answer. Estimate one
-    token per four characters in that case. The database write runs in the
-    background so that it does not delay the answer.
+    The provider reports no usage when the user stops an answer. Estimate the
+    cost from one token per four characters in that case. The database write
+    runs in the background so that it does not delay the answer.
     """
     total = reported_tokens(gathered) if gathered is not None else 0
-    if not total:
+    cost = reported_cost(gathered) if gathered is not None else 0.0
+    if total and cost:
+        _cost_per_token["latest"] = cost / total
+    else:
         characters = sum(len(_message_text(message)) for message in messages)
-        total = (characters + len(_message_text(gathered))) // 4
+        total = total or (characters + len(_message_text(gathered))) // 4
+        cost = total * _cost_per_token["latest"]
     usage = getattr(gathered, "usage_metadata", None) or {}
     logger.info(
-        "pass_usage user=%s round=%s input=%s cached=%s output=%s total=%s",
+        "pass_usage user=%s round=%s input=%s cached=%s output=%s total=%s cost=%.6f",
         (state["user_id"] or "anonymous")[:8],
         state["tool_rounds"],
         usage.get("input_tokens"),
         (usage.get("input_token_details") or {}).get("cache_read"),
         usage.get("output_tokens"),
         total,
+        cost,
     )
-    spawn("usage", asyncio.to_thread(record_usage, state["user_id"], total))
+    spawn("usage", record_cost(state["user_id"], cost))
 
 
 def _is_transient(exc: Exception) -> bool:
@@ -406,6 +416,17 @@ def build_graph(
     return graph.compile()
 
 
+def _cached_system_message(prompt: str) -> SystemMessage:
+    """Return the system message with a marker for the provider's prompt cache.
+
+    The tools and the system prompt are the same for most requests and make up
+    most of the input. Without the marker, OpenAI and Anthropic models reuse them
+    only within one answer. OpenRouter translates the marker for each provider.
+    """
+    marker = {"prompt_cache_breakpoint": {"mode": "explicit"}}
+    return SystemMessage(content=[{"type": "text", "text": prompt, **marker}])
+
+
 def _initial_state(
     user_input: UserInput,
     message_history: list[dict[str, str]] | None,
@@ -418,7 +439,7 @@ def _initial_state(
         plan.tools, disabled_tools, campus_data_available=plan.campus_data_available
     )
     messages: list[AnyMessage] = [
-        SystemMessage(content=prompt),
+        _cached_system_message(prompt),
         *sanitize_history(message_history),
     ]
     return AgentState(

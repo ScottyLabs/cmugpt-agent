@@ -22,6 +22,7 @@ from .moderation import (
     redacted_output_response,
 )
 from .schema import AgentResponse, UserInput
+from .usage_limits import record_cost
 
 logger = logging.getLogger(__name__)
 
@@ -31,7 +32,8 @@ TURN_TIMEOUT_SECONDS = 120.0
 
 async def _learn(user_id: str, query: str, answer: str) -> None:
     """Store the facts that the exchange reveals about the user."""
-    await learn(await ensure_store(), user_id, query, answer)
+    cost = await learn(await ensure_store(), user_id, query, answer)
+    await record_cost(user_id, cost)
 
 
 def _log_verdict(subject: str, verdict: Verdict) -> None:

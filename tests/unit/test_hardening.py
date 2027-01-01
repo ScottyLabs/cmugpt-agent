@@ -1,7 +1,7 @@
-"""Regression tests for user ID validation and fact sanitizing.
+"""Regression tests for user ID validation, fact sanitizing, and the title budget.
 
-The tests run offline. They clear the OpenAI and OpenRouter keys and stub the
-agent.
+The tests run offline. They clear the OpenAI and OpenRouter keys, stub the
+agent and the title model, and keep usage in memory.
 """
 
 from collections.abc import Iterator
@@ -11,12 +11,14 @@ from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
+from langchain_core.messages import AIMessage
 from langgraph.store.memory import InMemoryStore
 
-from cmugpt import memory
+from cmugpt import memory, title, usage_limits
 from cmugpt.api import server as app_module
 from cmugpt.api.routes import agent as agent_routes
 from cmugpt.schema import ActionType, AgentResponse, Thought, UserInput
+from cmugpt.settings import get_settings
 
 
 def assert_equal(actual: Any, expected: Any, label: str) -> None:
@@ -32,9 +34,11 @@ def assert_true(condition: bool, label: str) -> None:
 @pytest.fixture(autouse=True)
 def _offline_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     # Clear the API keys so moderation and title generation make no requests.
+    # Each test starts without recorded usage.
     monkeypatch.setenv("OPENAI_API_KEY", "")
     monkeypatch.setenv("OPENROUTER_API_KEY", "")
     monkeypatch.setenv("DATABASE_URL", "")
+    monkeypatch.setattr(usage_limits, "_local_usage", {})
     monkeypatch.delenv("AGENT_SHARED_SECRET", raising=False)
     monkeypatch.delenv("AGENT_ENV", raising=False)
     monkeypatch.setenv("AGENT_ALLOW_UNAUTHENTICATED", "1")
@@ -177,4 +181,64 @@ async def test_recall_block_contains_only_its_own_markers() -> None:
     assert_true(
         block.rstrip().splitlines()[-2] == "<<<END_USER_MEMORY>>>",
         "the block closes after the last fact",
+    )
+
+
+# Title token budget
+
+
+async def test_title_rejects_exhausted_user_before_model_call(
+    client: TestClient,
+) -> None:
+    await usage_limits.record_cost("spent-user", get_settings().daily_cost_limit_usd)
+    calls: list[str | None] = []
+
+    async def fake_title(query: str, *, user_id: str | None = None) -> str:
+        calls.append(user_id)
+        return "Directions to Gates"
+
+    with patch.object(agent_routes, "generate_chat_title", fake_title):
+        spent = client.post(
+            "/agent/title", json={"query": "Where is Gates?", "user_id": "spent-user"}
+        )
+        fresh = client.post(
+            "/agent/title", json={"query": "Where is Gates?", "user_id": "fresh-user"}
+        )
+
+    assert_equal(spent.status_code, HTTPStatus.TOO_MANY_REQUESTS, "exhausted user")
+    assert_equal(fresh.status_code, HTTPStatus.OK, "user with budget left")
+    assert_equal(fresh.json(), {"title": "Directions to Gates"}, "title returned")
+    assert_equal(calls, ["fresh-user"], "title generated only for the fresh user")
+
+
+class _FakeTitleModel:
+    """Return a fixed title with the usage metadata OpenRouter reports."""
+
+    async def ainvoke(self, messages: list[Any]) -> AIMessage:
+        return AIMessage(
+            content="Directions to Gates",
+            usage_metadata={
+                "input_tokens": 120,
+                "output_tokens": 4,
+                "total_tokens": 124,
+            },
+            response_metadata={"token_usage": {"cost": 0.002}},
+        )
+
+
+async def test_title_usage_is_recorded_for_the_user(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A key must be set for the title code to call the stubbed model.
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-openrouter-key")
+    monkeypatch.setattr(title, "chat_model", lambda *_, **__: _FakeTitleModel())
+
+    named = await title.generate_chat_title("Where is Gates?", user_id="title-user")
+    anonymous = await title.generate_chat_title("Where is Gates?")
+
+    assert_equal(named, "Directions to Gates", "title for the user")
+    assert_equal(anonymous, "Directions to Gates", "title without a user")
+    assert_equal(await usage_limits.spent_today("title-user"), 0.002, "cost recorded")
+    assert_equal(
+        await usage_limits.spent_today("anonymous"), 0, "anonymous usage not recorded"
     )

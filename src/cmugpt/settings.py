@@ -50,25 +50,28 @@ class Settings(BaseSettings):
     # Other models are rejected.
     # Keep in sync with AGENT_MODELS in the Surface.
     allowed_models: str = (
-        "openai/gpt-5.6-luna,deepseek/deepseek-v4-pro,minimax/minimax-m3,"
-        "z-ai/glm-5.2,google/gemini-3.5-flash-lite"
+        "openai/gpt-6-luna,meta/muse-ember-1.1,deepseek/deepseek-v4.1-flash-1214,"
+        "google/gemini-3.5-flash-lite,"
+        # Models of the previous Surface version. Remove them once no deployed
+        # Surface offers them, because most cost several times as much.
+        "openai/gpt-5.6-luna,deepseek/deepseek-v4-pro,minimax/minimax-m3,z-ai/glm-5.2"
     )
     # Model used when a request does not name one.
-    default_model: str = "openai/gpt-5.6-luna"
+    default_model: str = "openai/gpt-6-luna"
     # Model OpenRouter uses when the requested one is unavailable, or empty for none.
-    fallback_model: str = "google/gemini-3.5-flash-lite"
+    fallback_model: str = "meta/muse-ember-1.1"
     # Reasoning effort for chat answers, or empty for the model's own default.
     # More reasoning delays the first visible text.
     chat_reasoning_effort: str = "low"
     # Whether to build the index of CMU pages. Previews turn it off.
     index_pages: bool = True
+    # Daily limit for the cost of one user's requests, in US dollars.
+    daily_cost_limit_usd: float = 0.05
     # Share of the answers based on campus data that a small model checks, from 0 to 1.
     answer_check_rate: float = 0.05
-    answer_check_model: str = "google/gemini-3.5-flash-lite"
+    answer_check_model: str = "meta/muse-ember-1.1"
     title_model: str = "qwen/qwen3.7-flash"
     memory_extraction_model: str = "qwen/qwen3.7-flash"
-    # SQLite file that stores per-user daily token usage.
-    token_usage_db: str = "/tmp/cmugpt_token_usage.sqlite3"
     # Address of CMU Maps, which the map links point to.
     # Keep in sync with CMU_MAPS_ORIGIN in the Surface, which rejects other addresses.
     cmu_maps_url: str = "https://cmumaps.com"

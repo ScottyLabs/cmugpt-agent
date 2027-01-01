@@ -16,7 +16,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 from langgraph.store.base import BaseStore
 
-from ..llm import chat_model
+from ..llm import chat_model, reported_cost
 from ..settings import get_settings
 from .facts import add_fact, relevant_facts, replace_fact
 from .store import item_text
@@ -142,16 +142,16 @@ async def learn(
     user_id: str,
     user_text: str,
     assistant_text: str,
-) -> None:
+) -> float:
     """Extract facts from the latest exchange and store them.
 
     Skip extraction when the user's message is empty or the rate limit is
-    reached.
+    reached. Return the cost in US dollars.
     """
     if not user_text.strip():
-        return
+        return 0.0
     if not _learn_allowed(user_id):
-        return
+        return 0.0
 
     # Number the stored facts so that the model can name the ones to correct.
     existing = await relevant_facts(store, user_id, user_text)
@@ -174,3 +174,4 @@ async def learn(
     # add_fact skips a fact that is already stored.
     for text in edits.add:
         await add_fact(store, user_id, text, source="extraction")
+    return reported_cost(response)

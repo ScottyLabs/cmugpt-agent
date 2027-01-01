@@ -19,7 +19,7 @@ from langchain_core.tools import BaseTool, StructuredTool, ToolException
 from langchain_openai import ChatOpenAI
 from langgraph.store.memory import InMemoryStore
 
-from cmugpt import background, graph, memory, planning, token_limits, tool_execution
+from cmugpt import background, graph, memory, planning, tool_execution, usage_limits
 from cmugpt.guards import REFUSAL_TEXT
 from cmugpt.maps.inference import SHOW_MAP_TOOL_NAME
 from cmugpt.maps.tool import build_show_map_tool
@@ -104,6 +104,21 @@ async def run(
     text = "".join(data["text"] for name, data in events if name == "delta")
     assert events[-1][0] == "done"
     return text, events[-1][1], events
+
+
+@pytest.fixture(autouse=True)
+def _fresh_usage(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(usage_limits, "_local_usage", {})
+
+
+async def test_requests_of_all_users_share_a_cached_prefix() -> None:
+    model = ScriptedModel(["Hello"])
+    await run(model, [], user_id="first-user")
+    await run(model, [], user_id="second-user")
+    first, second = (messages[0].content for messages in model.passes)
+    assert first == second
+    [block] = first
+    assert block["prompt_cache_breakpoint"] == {"mode": "explicit"}
 
 
 async def test_short_answers_are_streamed() -> None:
@@ -228,7 +243,7 @@ async def test_stopped_answer_counts_against_the_budget() -> None:
     turn.cancel()
     await asyncio.gather(turn, return_exceptions=True)
     await background.drain()
-    assert token_limits._read_tokens("stopper") > 0
+    assert await usage_limits.spent_today("stopper") > 0
 
 
 async def test_context_is_placed_before_the_user_message() -> None:

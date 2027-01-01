@@ -8,9 +8,10 @@ import logging
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from .llm import chat_model
+from .llm import chat_model, reported_cost
 from .moderation import ALLOW, moderate_text
 from .settings import get_settings
+from .usage_limits import record_cost
 
 logger = logging.getLogger(__name__)
 
@@ -36,8 +37,15 @@ def _clean(raw: str) -> str | None:
     return title
 
 
-async def generate_chat_title(first_message: str) -> str | None:
-    """Return a short title for the chat, or None on failure."""
+async def generate_chat_title(
+    first_message: str, *, user_id: str | None = None
+) -> str | None:
+    """Return a short title for the chat, or None on failure.
+
+    Record the cost against ``user_id`` when one is given.
+    Calls without a user_id are not recorded, so they cannot exhaust the
+    shared anonymous limit.
+    """
     text = first_message.strip()
     if not get_settings().openrouter_api_key or not text:
         return None
@@ -57,6 +65,8 @@ async def generate_chat_title(first_message: str) -> str | None:
                 HumanMessage(content=text[:_MAX_INPUT_CHARS]),
             ]
         )
+        if user_id:
+            await record_cost(user_id, reported_cost(reply))
         return _clean(str(reply.content))
     except Exception as exc:  # noqa: BLE001 - never break the turn over a title
         logger.warning("title: generation failed (%s)", exc)
