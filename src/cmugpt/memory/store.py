@@ -132,7 +132,7 @@ async def setup_store() -> BaseStore:
             # Open the PostgreSQL store and run its migrations.
             # Close the store again if setup fails.
             _pg_cm = AsyncPostgresStore.from_conn_string(
-                _conn_string_with_search_path(db_url),
+                _conn_string(db_url),
                 # The index config has PostgreSQL-specific keys.
                 # IndexConfig does not declare them, hence the cast.
                 index=cast(Any, index),
@@ -248,16 +248,21 @@ async def _verify_postgres_vector_dimensions(store: Any) -> None:
         )
 
 
-def _conn_string_with_search_path(db_url: str) -> str:
-    """Add the memory schema to the connection string's search_path.
+def _conn_string(db_url: str) -> str:
+    """Add the text encoding and the memory schema to the connection string.
 
-    Return the URL unchanged if it already sets `options=`.
+    Keep the values that the URL already sets.
     """
-    if "options=" in db_url:
-        return db_url
-    options = f"options=-csearch_path%3D{_PG_SCHEMA},public"
-    separator = "&" if "?" in db_url else "?"
-    return f"{db_url}{separator}{options}"
+    defaults = {
+        # Without this, a database with the SQL_ASCII encoding returns text as bytes.
+        "client_encoding": "utf8",
+        "options": f"-csearch_path%3D{_PG_SCHEMA},public",
+    }
+    for name, value in defaults.items():
+        if f"{name}=" not in db_url:
+            separator = "&" if "?" in db_url else "?"
+            db_url = f"{db_url}{separator}{name}={value}"
+    return db_url
 
 
 async def _setup_postgres_store(store: Any, db_url: str) -> None:

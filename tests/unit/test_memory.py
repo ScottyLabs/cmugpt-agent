@@ -13,11 +13,13 @@ from math import sqrt
 from typing import Any, cast
 from unittest.mock import patch
 
+import pytest
 from langchain_core.messages import AIMessage
 from langgraph.store.base import IndexConfig, SearchItem
 from langgraph.store.memory import InMemoryStore
 
 from cmugpt import memory
+from cmugpt.memory.store import _conn_string
 
 _EMBED_DIMS = 64
 
@@ -740,3 +742,22 @@ async def test_recall_ranks_facts_when_there_are_many() -> None:
     assert_equal(
         block.count("\n- "), memory.facts._RECALL_TOP_FACTS, "only the top facts"
     )
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        (
+            "postgresql://db/bark",
+            "postgresql://db/bark?client_encoding=utf8"
+            "&options=-csearch_path%3Dagent_memory,public",
+        ),
+        (
+            "postgresql:///bark?host=/tmp&options=-cwork_mem%3D8MB",
+            "postgresql:///bark?host=/tmp&options=-cwork_mem%3D8MB"
+            "&client_encoding=utf8",
+        ),
+    ],
+)
+def test_connection_string_keeps_existing_values(url: str, expected: str) -> None:
+    assert_equal(_conn_string(url), expected, "connection string")

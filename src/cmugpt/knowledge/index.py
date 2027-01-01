@@ -19,7 +19,7 @@ from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from importlib.resources import files
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
@@ -143,7 +143,7 @@ async def _read_official_page(
 
 def _official_entries() -> list[dict[str, Any]]:
     """Return the entries of pages.json."""
-    return json.loads(files(__package__).joinpath("pages.json").read_text())
+    return json.loads(Path(__file__).with_name("pages.json").read_text())
 
 
 async def _read_official_pages() -> list[_Page]:

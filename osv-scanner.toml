@@ -1,0 +1,17 @@
+# No released version of orjson fixes these advisories as of 3.13.0.
+# The scan fails again after the dates below. Remove the entries once a fixed version is in uv.lock.
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-4403"
+ignoreUntil = 2027-03-01
+reason = "Needs JSON with attacker-chosen keys. The service only parses its own database records with orjson, and their keys are fixed"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-4405"
+ignoreUntil = 2027-03-01
+reason = "Needs a released memoryview passed to orjson.loads. LangGraph passes the bytes that the database driver returns"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-4406"
+ignoreUntil = 2027-03-01
+reason = "Needs nested arrays passed to orjson.dumps. LangGraph only uses it for search filters, which the service does not use"
