@@ -1,9 +1,9 @@
-"""The maps_show_map tool, which the model calls to attach a campus map.
+"""The tool that the model calls to attach a campus map to its answer.
 
-The model decides whether an answer needs a map and which buildings it shows.
-The tool's arguments are limited to catalog building codes, and the map guard
-in maps/inference.py validates them again before building the URL. The tool
-itself returns only a confirmation message.
+The model decides whether an answer needs a map and what it shows. The building
+codes are limited to the catalog, and the map guard in maps/inference.py
+validates them again before building the payload. The tool returns only a
+confirmation message.
 
 This module is separate from maps/inference.py so that inference has no
 LangChain dependency.

@@ -20,7 +20,7 @@ import pytest
 from fastapi.testclient import TestClient
 from langchain_openai import OpenAIEmbeddings
 
-from cmugpt import moderation, relay
+from cmugpt import moderation, openai_api, relay
 from cmugpt.memory import store
 
 REAL_KEY = "sk-test-real-openai-key-0000"
@@ -374,13 +374,8 @@ async def test_moderation_follows_the_base_url(monkeypatch: pytest.MonkeyPatch) 
         scores = {"sexual": 0.0}
         return httpx.Response(200, json={"results": [{"category_scores": scores}]})
 
-    real_client = httpx.AsyncClient
-    transport = httpx.MockTransport(answer)
-    monkeypatch.setattr(
-        moderation.httpx,
-        "AsyncClient",
-        lambda **kwargs: real_client(transport=transport, **kwargs),
-    )
+    client = httpx.AsyncClient(transport=httpx.MockTransport(answer))
+    monkeypatch.setattr(openai_api, "_shared_client", lambda: client)
     monkeypatch.setenv("OPENAI_API_KEY", RELAY_TOKEN)
 
     await moderation.moderate_text("hello")

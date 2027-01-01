@@ -9,8 +9,11 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from cmugpt.graph import drain_background_tasks
+from cmugpt.background import drain, spawn
+from cmugpt.mcp_client import close_connection
+from cmugpt.mcp_tools import load_campus_tools
 from cmugpt.memory import close_store, setup_store
+from cmugpt.openai_api import close_client
 from cmugpt.settings import get_settings
 
 from .routes import agent, health, memory, preview
@@ -54,10 +57,10 @@ def _validate_runtime_configuration() -> None:
 
 @asynccontextmanager
 async def _lifespan(_: FastAPI) -> AsyncGenerator[None]:
-    """Open the memory store on startup and close it on shutdown.
+    """Open the shared connections on startup and close them on shutdown.
 
-    Shutdown waits for pending memory extraction tasks before closing the
-    store.
+    Shutdown waits for pending background tasks, such as memory extraction,
+    before it closes the connections they use.
     """
     _validate_runtime_configuration()
     # Log a warning when the protected routes are open or unavailable.
@@ -74,10 +77,15 @@ async def _lifespan(_: FastAPI) -> AsyncGenerator[None]:
                 "refuse every request until it is configured."
             )
     await setup_store()
+    # Load the campus tools now so that the first user does not wait for them.
+    # An MCP outage must not stop the service from starting.
+    spawn("load campus tools", load_campus_tools())
     try:
         yield
     finally:
-        await drain_background_tasks()
+        await drain()
+        await close_connection()
+        await close_client()
         await close_store()
 
 

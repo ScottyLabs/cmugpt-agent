@@ -14,10 +14,14 @@ from typing import Any, Literal
 
 from langgraph.store.base import BaseStore, SearchItem
 
+from ..guards import strip_block_markers
 from .store import FACTS, has_index, is_valid_user_id, item_text, now_iso, search
 
-# Maximum number of facts included in each prompt.
-_RECALL_FACTS = 8
+# Users with at most this many facts have all of them included in the prompt.
+# This needs no embedding request, and no relevant fact can be missed.
+_RECALL_ALL_FACTS = 40
+# Number of most relevant facts to include for users with more facts.
+_RECALL_TOP_FACTS = 15
 
 # Minimum cosine similarity for treating a new fact as a duplicate.
 _DEDUP_SCORE = 0.92
@@ -99,19 +103,30 @@ def _keyword_matches(items: list[SearchItem], query: str) -> list[SearchItem]:
     return [item for overlap, item in scored if overlap == best]
 
 
-async def recall(
-    store: BaseStore,
-    user_id: str,
-    query: str,
-    *,
-    k_facts: int = _RECALL_FACTS,
-) -> str:
-    """Return a prompt block with the user's most relevant facts.
+async def relevant_facts(
+    store: BaseStore, user_id: str, query: str
+) -> list[SearchItem]:
+    """Return the facts to consider for the query, newest first.
 
-    Return an empty string when nothing matches. The block marks the facts as
-    untrusted data because they contain user input.
+    Return every fact if the user has at most _RECALL_ALL_FACTS. Otherwise,
+    return the facts most similar to the query, or the most recent ones if
+    semantic search is unavailable.
     """
-    facts = await search(store, (user_id, FACTS), query, k_facts)
+    namespace = (user_id, FACTS)
+    facts = await search(store, namespace, None, _RECALL_ALL_FACTS + 1)
+    if len(facts) > _RECALL_ALL_FACTS:
+        ranked = await search(store, namespace, query, _RECALL_TOP_FACTS)
+        facts = ranked or facts[:_RECALL_TOP_FACTS]
+    return sorted(facts, key=lambda item: item.updated_at, reverse=True)
+
+
+async def recall(store: BaseStore, user_id: str, query: str) -> str:
+    """Return a prompt block with the facts that may affect the answer.
+
+    Return an empty string when the user has no facts. The block marks the facts
+    as untrusted data because they contain user input.
+    """
+    facts = await relevant_facts(store, user_id, query)
     if not facts:
         return ""
 
@@ -135,9 +150,38 @@ async def recall(
 
 FactWriteStatus = Literal["saved", "duplicate", "updated", "skipped"]
 
-# Match runs of angle brackets, which are removed from stored facts.
-# A stored fact must not close the <<<USER_MEMORY>>> block that recall() builds.
-_SENTINEL_RE = re.compile(r"<{3,}|>{3,}")
+
+def _clean_fact(text: str) -> str:
+    """Normalize whitespace and remove the markers that delimit the memory block."""
+    return strip_block_markers(" ".join(text.split())).strip()
+
+
+async def replace_fact(
+    store: BaseStore, user_id: str, existing: SearchItem, text: str
+) -> bool:
+    """Replace the wording of a stored fact that is out of date.
+
+    Keep the fact's id, source, and creation time. Return False and change
+    nothing if the new text is empty.
+    """
+    text = _clean_fact(text)
+    if not text:
+        return False
+    await store.aput(
+        (user_id, FACTS),
+        existing.key,
+        {**existing.value, "text": text, "updated_at": now_iso()},
+    )
+    return True
+
+
+async def find_fact(store: BaseStore, user_id: str, text: str) -> SearchItem | None:
+    """Return the stored fact with exactly this text, ignoring case and spacing."""
+    wanted = " ".join(text.split()).lower()
+    for item in await search(store, (user_id, FACTS), None, MAX_FACTS):
+        if item_text(item).lower() == wanted:
+            return item
+    return None
 
 
 async def add_fact(
@@ -161,8 +205,7 @@ async def add_fact(
     """
     if not is_valid_user_id(user_id):
         return None, "skipped"
-    # Normalize whitespace and remove sentinel characters.
-    text = _SENTINEL_RE.sub("", " ".join(text.split())).strip()
+    text = _clean_fact(text)
     if not text:
         return None, "skipped"
     namespace = (user_id, FACTS)

@@ -14,7 +14,7 @@ from langchain_core.tools import BaseTool, StructuredTool
 from langgraph.store.base import BaseStore
 from pydantic import BaseModel, Field
 
-from .facts import add_fact, forget, resolve_forget_targets
+from .facts import add_fact, find_fact, forget, replace_fact, resolve_forget_targets
 from .manage import clear_memory
 from .store import is_valid_user_id
 
@@ -47,6 +47,14 @@ class _RememberArgs(BaseModel):
             "One concise, durable fact about the user worth remembering in "
             "future chats (a stable preference, identity, or ongoing context) "
             "- not transient details about the current question."
+        ),
+    )
+    replaces: str | None = Field(
+        default=None,
+        description=(
+            "The exact text of a remembered fact that this one corrects or "
+            "makes outdated, for example 'Lives in Mudge' when the user has "
+            "moved. Omit when nothing stored is contradicted."
         ),
     )
 
@@ -88,8 +96,19 @@ def build_memory_tools(store: BaseStore, user_id: str) -> list[BaseTool]:
     if not is_valid_user_id(user_id):
         return []
 
-    async def _remember(fact: str) -> MemoryWriteResult:
+    async def _remember(fact: str, replaces: str | None = None) -> MemoryWriteResult:
         normalized_fact = " ".join(fact.split())
+        # Correct an outdated fact in place so that both versions are not kept.
+        if replaces:
+            outdated = await find_fact(store, user_id, replaces)
+            if outdated and await replace_fact(
+                store, user_id, outdated, normalized_fact
+            ):
+                return MemoryWriteResult(
+                    message=f"Updated memory: {normalized_fact}",
+                    memory_id=outdated.key,
+                    fact=normalized_fact,
+                )
         memory_id, status = await add_fact(
             store, user_id, normalized_fact, source="tool"
         )
@@ -171,8 +190,8 @@ def build_memory_tools(store: BaseStore, user_id: str) -> list[BaseTool]:
             description=(
                 "Save a durable fact about the user (a stable preference, "
                 "identity, or ongoing context) so future chats can use it. Call "
-                "this only when the user explicitly asks you to remember or "
-                "save the fact."
+                "this only when the user asks you to remember or keep in mind "
+                "the fact. Facts they mention in passing are saved automatically."
             ),
             args_schema=_RememberArgs,
         ),

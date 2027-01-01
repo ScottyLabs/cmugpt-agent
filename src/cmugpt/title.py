@@ -47,7 +47,9 @@ async def generate_chat_title(first_message: str) -> str | None:
     if verdict.action != ALLOW:
         return "New chat"
     # Generate the title from the start of the message.
-    model = chat_model(get_settings().title_model, temperature=0.0, reasoning_off=True)
+    model = chat_model(
+        get_settings().title_model, temperature=0.0, reasoning_effort="none"
+    )
     try:
         reply = await model.ainvoke(
             [

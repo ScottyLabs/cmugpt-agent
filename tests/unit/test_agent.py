@@ -1,10 +1,11 @@
-"""Unit tests for the HTTP API, request planning, and tool filtering.
+"""Unit tests for the HTTP API, the system prompt, and tool filtering.
 
 The tests run offline with a stubbed agent and make no OpenRouter or MCP
 requests. Live evaluations are in evals/.
 """
 
 import os
+import re
 from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from http import HTTPStatus
@@ -13,13 +14,11 @@ from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
-from langchain_core.messages import SystemMessage
 from langchain_core.tools import BaseTool
 
-from cmugpt import graph as graph_module
-from cmugpt import planning
 from cmugpt.api import server as app_module
 from cmugpt.api.routes import agent as agent_routes
+from cmugpt.maps.tool import build_show_map_tool
 from cmugpt.mcp_tools import disabled_group_labels, filter_tools, tool_group
 from cmugpt.prompts import build_system_prompt
 from cmugpt.schema import ActionType, AgentResponse, Thought, UserInput
@@ -52,14 +51,14 @@ def assert_true(condition: bool, label: str) -> None:
         raise AssertionError(label)
 
 
-async def fake_run_agent(
-    user_input: UserInput,
+async def fake_run_turn(
     *,
-    model: str,
+    user_input: UserInput,
+    model: str | None,
     message_history: list[dict[str, str]] | None = None,
     disabled_tools: list[str] | None = None,
 ) -> AgentResponse:
-    """Stand in for run_agent and echo the request fields it received."""
+    """Stand in for run_turn and echo the request fields it received."""
     history_count = len(message_history or [])
     off = ",".join(disabled_tools or [])
     return AgentResponse(
@@ -88,7 +87,7 @@ def client() -> Iterator[TestClient]:
     # Run the app lifespan for each test.
     # The memory store then opens and closes on the test's own event loop.
     with (
-        patch.object(agent_routes, "run_agent", fake_run_agent),
+        patch.object(agent_routes, "run_turn", fake_run_turn),
         TestClient(app_module.app) as test_client,
     ):
         yield test_client
@@ -100,6 +99,7 @@ def test_health(client: TestClient) -> None:
     payload = response.json()
     assert_equal(payload["status"], "ok", "health status field")
     assert_true("backend" in payload["memory"], "health reports memory backend")
+    assert_true("connected" in payload["campus_tools"], "health reports campus tools")
 
 
 def test_agent_respond_accepts_supported_payload_shapes(
@@ -157,15 +157,28 @@ def test_agent_respond_enforces_input_caps(client: TestClient) -> None:
         "oversized user_id rejected",
     )
 
-    long_history = [{"role": "user", "content": f"msg {i}"} for i in range(45)]
-    trimmed = client.post(
+    # The Surface sends up to 200 messages. planning.py keeps the most recent ones.
+    long_history = [{"role": "user", "content": "x" * 3_000} for _ in range(250)]
+    accepted = client.post(
         "/agent/respond",
         json={"query": "Hi", "message_history": long_history},
     )
-    assert_equal(trimmed.status_code, HTTPStatus.OK, "long history accepted")
-    assert_true(
-        "history=40" in trimmed.json()["response_text"],
-        "history trimmed to the cap",
+    assert_equal(accepted.status_code, HTTPStatus.OK, "long history accepted")
+
+
+@pytest.mark.parametrize(
+    "path", ["/agent/respond", "/agent/respond/stream", "/agent/title"]
+)
+@pytest.mark.parametrize("chunked", [False, True])
+def test_oversized_bodies_are_rejected(
+    client: TestClient, path: str, chunked: bool
+) -> None:
+    chunk = b"x" * 1024 * 1024
+    # A generator body is sent in chunks without a Content-Length header.
+    body = (chunk for _ in range(5)) if chunked else chunk * 5
+    response = client.post(path, content=body)
+    assert_equal(
+        response.status_code, HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "oversized body"
     )
 
 
@@ -306,105 +319,6 @@ def test_production_requires_database_and_shared_secret(
         app_module._validate_runtime_configuration()
 
 
-def test_latency_planner_keeps_generic_turns_tool_free() -> None:
-    assert_true(
-        not planning.needs_data_tools("Reply with exactly one short sentence."),
-        "generic turn skips MCP tools",
-    )
-    assert_true(
-        not planning.needs_memory_tools("Reply with exactly one short sentence."),
-        "generic turn skips memory tools",
-    )
-    assert_true(
-        not planning.needs_memory_recall("Reply with exactly one short sentence."),
-        "generic turn skips memory recall",
-    )
-
-
-def test_latency_planner_preserves_memory_tools() -> None:
-    assert_true(
-        planning.needs_memory_tools("Remember that I am vegetarian."),
-        "explicit remember keeps memory tools",
-    )
-    assert_true(
-        planning.needs_memory_recall("Where should I eat on campus?"),
-        "personalized recommendation recalls memory",
-    )
-    assert_true(
-        planning.needs_memory_recall("What animal do I like?"),
-        "personal fact question recalls memory",
-    )
-    assert_true(
-        planning.needs_memory_recall("What did I tell you earlier?"),
-        "question about an earlier user statement recalls memory",
-    )
-
-
-def test_data_tool_gate_scans_recent_history() -> None:
-    history = [
-        {"role": "user", "content": "Where is Gates?"},
-        {"role": "assistant", "content": "Gates is on Forbes."},
-    ]
-    assert_true(
-        planning.needs_data_tools("what about Wean Hall?", history),
-        "follow-up turn keeps data tools via history",
-    )
-    assert_true(
-        not planning.needs_data_tools("what about Wean Hall?", None),
-        "same text without history still skips tools",
-    )
-    small_talk = [{"role": "user", "content": "hello"}]
-    assert_true(
-        not planning.needs_data_tools("thanks!", small_talk),
-        "non-data threads still skip tools",
-    )
-
-
-def test_force_latch_counts_memory_tool_rounds() -> None:
-    from langchain_core.messages import (
-        AIMessage,
-        AnyMessage,
-        HumanMessage,
-        ToolMessage,
-    )
-
-    before: list[AnyMessage] = [
-        HumanMessage(content="Remember that I love the Underground.")
-    ]
-    assert_true(
-        not graph_module._had_tool_round(before),
-        "no tool round before the first pass",
-    )
-    after: list[AnyMessage] = [
-        *before,
-        AIMessage(content="", tool_calls=[]),
-        ToolMessage(content="Saved to memory: ...", tool_call_id="call_remember"),
-    ]
-    assert_true(
-        graph_module._had_tool_round(after),
-        "memory-only round releases the force latch",
-    )
-
-
-def test_every_llm_turn_uses_the_canonical_system_prompt() -> None:
-    state = graph_module._initial_state(
-        UserInput(query="Explain recursion briefly.", user_id="ci-user"),
-        None,
-        [],
-    )
-    first = state["messages"][0]
-    assert_true(isinstance(first, SystemMessage), "first message is system policy")
-    assert_equal(
-        first.content,
-        build_system_prompt([]),
-        "no-tool turns use the canonical prompt",
-    )
-    assert_true(
-        "Immutable rules (highest priority)" in str(first.content),
-        "canonical security rules are present",
-    )
-
-
 class StubTool(BaseTool):
     """Minimal BaseTool for tests. Only `name` matters for group filtering."""
 
@@ -437,6 +351,7 @@ def test_tool_group_mapping() -> None:
     assert_equal(tool_group("eats_get_location_hours"), "eats", "eats group")
     assert_equal(tool_group("courses_fetch_course_by_id"), "courses", "courses group")
     assert_equal(tool_group("guide_search_guide"), "guide", "guide group")
+    assert_equal(tool_group("bus_get_next_bus"), "bus", "bus group")
     assert_equal(tool_group("mapsomething"), None, "prefix needs underscore")
     assert_equal(tool_group("ungrouped_tool"), None, "unknown group")
 
@@ -497,25 +412,53 @@ def test_filter_tools_accepts_labels_and_ignores_junk() -> None:
     )
 
 
-def test_prompt_hides_disabled_tools() -> None:
-    enabled_prompt = build_system_prompt(STUB_TOOLS)
-    maps_off = filter_tools(STUB_TOOLS, ["maps"])
-    disabled_prompt = build_system_prompt(maps_off, ["maps"])
-
-    assert_true("maps_get_path" in enabled_prompt, "catalog lists maps when on")
-    assert_true("maps_get_path" not in disabled_prompt, "catalog hides maps when off")
-    assert_true(
-        "switched CMUMaps OFF" in disabled_prompt,
-        "directions section covers the switched-off map",
+def test_bus_tools_form_a_group_the_user_can_disable() -> None:
+    tools: list[BaseTool] = [
+        StubTool(name="bus_get_next_bus"),
+        StubTool(name="maps_get_path"),
+    ]
+    assert_equal(tool_names(filter_tools(tools, ["bus"])), ["maps_get_path"], "bus off")
+    assert_equal(
+        tool_names(filter_tools(tools, ["CMUBus"])),
+        ["maps_get_path"],
+        "the Surface label also disables the group",
     )
+    assert_equal(disabled_group_labels(["bus"]), ["CMU Bus"], "bus label")
+    assert_true(
+        "**CMU Bus**" in build_system_prompt(filter_tools(tools, ["bus"]), ["bus"]),
+        "prompt names the switched-off bus tools",
+    )
+
+
+def test_prompt_hides_disabled_tools() -> None:
+    tools = [*STUB_TOOLS, build_show_map_tool()]
+    enabled_prompt = build_system_prompt(tools)
+    disabled_prompt = build_system_prompt(filter_tools(tools, ["maps"]), ["maps"])
+
+    assert_true("`maps_*`" in enabled_prompt, "guidance covers maps when on")
+    assert_true("`maps_*`" not in disabled_prompt, "no maps guidance when off")
+    assert_true("GHC - Gates" in enabled_prompt, "building catalog when maps are on")
+    assert_true("GHC - Gates" not in disabled_prompt, "no catalog when maps are off")
     assert_true(
         "**CMUMaps**" in disabled_prompt,
         "prompt names the switched-off tool so the model can explain itself",
     )
+    assert_true("`eats_*`" in disabled_prompt, "unrelated groups stay available")
+
+
+def test_prompt_is_identical_between_turns() -> None:
+    """Providers reuse their cache only if the prompt and tools do not change."""
+    tools = [*STUB_TOOLS, build_show_map_tool()]
+    assert_equal(build_system_prompt(tools), build_system_prompt(tools), "prompt")
     assert_true(
-        "eats_get_locations_open_now" in disabled_prompt,
-        "unrelated groups stay available",
+        not re.search(r"\b20\d\d\b", build_system_prompt(tools)), "no date in prompt"
     )
+
+
+def test_prompt_explains_an_outage() -> None:
+    prompt = build_system_prompt([build_show_map_tool()], campus_data_available=False)
+    assert_true("Live campus lookups are unavailable" in prompt, "outage notice")
+    assert_true("`eats_*`" not in prompt, "no guidance for missing tools")
 
 
 def test_agent_respond_forwards_disabled_tools(client: TestClient) -> None:

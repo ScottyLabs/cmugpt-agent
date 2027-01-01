@@ -6,6 +6,7 @@ from http import HTTPStatus
 from fastapi import APIRouter
 from fastapi.responses import JSONResponse
 
+from cmugpt.mcp_client import connection_status
 from cmugpt.memory import store_is_ready, store_status
 from cmugpt.settings import get_settings
 
@@ -18,7 +19,11 @@ _ready_cache: tuple[float, bool] | None = None
 
 @router.get("/api/health")
 async def health() -> JSONResponse:
-    """Report service status, the deployed commit, and the active memory backend."""
+    """Report service status, the deployed commit, memory, and campus tools.
+
+    The campus tools do not affect the HTTP status, because the agent still
+    answers without them and an MCP outage should not fail a deployment.
+    """
     # Cache the readiness result briefly to limit database queries.
     # The check queries the memory store, and this endpoint is unauthenticated.
     global _ready_cache
@@ -34,6 +39,7 @@ async def health() -> JSONResponse:
             "status": "ok" if ready else "degraded",
             "commit": get_settings().commit_hash or None,
             "memory": memory,
+            "campus_tools": connection_status(),
         },
         status_code=HTTPStatus.OK if ready else HTTPStatus.SERVICE_UNAVAILABLE,
     )

@@ -69,7 +69,7 @@ An empty `DATABASE_URL` selects the in-memory store, so the tests do not need a 
 
 Add unit tests for changes in behavior. Bug fixes should include a regression test that reproduces the bug.
 
-Live evaluations take longer to run. They call OpenRouter and the MCP server, and the requests are billed to the configured API keys. Run them when you change prompts or tool selection:
+Live evaluations take longer to run. They call OpenRouter and the MCP server, and the requests are billed to the configured API keys. Run them when you change the prompts, the tools, or the default model:
 
 ```sh
 uv run pytest evals

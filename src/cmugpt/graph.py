@@ -1,19 +1,22 @@
 """LangGraph control flow for the Bark Agent.
 
-A single compiled `StateGraph` serves both `/agent/respond` and
-`/agent/respond/stream`. The model writes plain Markdown and requests a campus
-map by calling the local maps_show_map tool. Deterministic nodes validate that
-request and set cmu_maps, services_used, and thought in the graph state.
+A single compiled `StateGraph` serves complete and streamed answers. The model
+writes plain Markdown and requests a campus map by calling the local
+maps_show_map tool. Deterministic nodes validate that request and set cmu_maps,
+services_used, and thought in the graph state.
 
-The graph runs ``START -> recall -> agent``. From ``agent`` it continues to
+The graph runs ``START -> context -> agent``. From ``agent`` it continues to
 ``tools`` and back to ``agent`` while the model requests tool calls, then to
 ``postprocess`` and ``END`` for the final answer.
 
 Streaming uses LangGraph's custom stream channel. Nodes emit typed events
-through the injected `writer`, and the public entry points forward them as
+through the injected `writer`, and `stream_agent_response` forwards them as
 ``(event_name, data)`` tuples that match the SSE contract (``status``, ``map``,
-``memory``, ``delta``, ``done``, ``error``). A non-streaming ``ainvoke`` run
-discards the events.
+``memory``, ``delta``, ``done``).
+
+Text that has been streamed is never changed afterwards, except that an answer
+which leaks the system prompt is replaced with a refusal. The stored answer
+therefore matches what the user saw.
 """
 
 from __future__ import annotations
@@ -24,68 +27,56 @@ import operator
 from collections.abc import AsyncIterator, Awaitable
 from typing import Annotated, Any, Protocol, TypedDict
 
+import httpx
+import openai
 from langchain_core.messages import (
     AIMessage,
     AIMessageChunk,
     AnyMessage,
     HumanMessage,
     SystemMessage,
-    ToolMessage,
 )
-from langchain_core.tools import BaseTool, ToolException
+from langchain_core.tools import BaseTool
 from langchain_openai import ChatOpenAI
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.graph.state import CompiledStateGraph
-from langgraph.store.base import BaseStore
 from langgraph.types import StreamWriter
 
+from .background import spawn
 from .guards import (
     REFUSAL_TEXT,
     StreamScrubber,
     apply_output_guard,
-    apply_tool_transparency_guard,
     canned_refusal_response,
     compute_thought,
     is_flagrant_injection,
-    should_require_tool,
 )
-from .llm import chat_model
-from .maps.inference import (
-    SHOW_MAP_TOOL_NAME,
-    _apply_cmu_maps_guard,
-    query_has_map_intent,
-)
-from .mcp_tools import (
-    normalize_disabled_groups,
-)
-from .memory import (
-    FORGET_TOOL,
-    REMEMBER_TOOL,
-    ensure_store,
-    is_internal_memory_tool,
-    learn,
-    recall,
-)
-from .planning import helper_messages, prepare_tools_and_store, sanitize_history
-from .prompts import build_system_prompt, is_routing_tool
-from .schema import ActionType, AgentResponse, CmuMaps, Metadata, Thought, UserInput
+from .llm import chat_model, reported_tokens
+from .maps.inference import SHOW_MAP_TOOL_NAME, requested_map
+from .planning import TurnPlan, build_turn_context, plan_turn, sanitize_history
+from .prompts import PROTECTED_RULES, build_system_prompt
+from .schema import ActionType, AgentResponse, CmuMaps, Thought, UserInput
 from .settings import get_settings
 from .token_limits import record_usage
+from .tool_execution import run_tool_calls
 
 logger = logging.getLogger(__name__)
 
 StreamEvent = tuple[str, dict[str, Any]]
 
+# Maximum number of tool rounds in one turn.
+# The model must answer with the data it has after the last round.
+MAX_TOOL_ROUNDS = 6
+# Each round takes two graph steps. The remaining steps are context,
+# postprocess, and the final model pass.
+_RECURSION_LIMIT = 2 * MAX_TOOL_ROUNDS + 5
 
-# Maximum number of characters retained from each tool result.
-# Tool results are included in subsequent model calls, so the cap limits input costs.
-# The full dining list currently contains about 9,000 characters.
-_TOOL_RESULT_MAX_CHARS = 12_000
-# Marker that tells the model a truncated result is incomplete.
-_TOOL_RESULT_TRUNCATION_MARKER = (
-    "\n[Result truncated. More entries exist beyond this point.]"
+_NO_ANSWER_TEXT = (
+    "I'm sorry, I couldn't generate a response for that. "
+    "Please try rephrasing your question."
 )
+_WITHHELD_NOTICE = "\n\n[Response withheld.]"
 
 
 class AgentState(TypedDict):
@@ -95,23 +86,17 @@ class AgentState(TypedDict):
     query: str
     # Owner of the memory namespace and the daily token budget for this run.
     user_id: str | None
-    memory_block: str
+    # Date and memory, and the position in `messages` where they belong.
+    turn_context: str
+    context_index: int
+    # Data tool calls, including the tools that display a map.
     tool_invocations: Annotated[list[dict[str, Any]], operator.add]
-    services_used: Annotated[list[str], operator.add]
-    response_text: str
-    streamed: bool
-    response_payload: dict[str, Any]
-    # Tool groups the user disabled in the Surface. Their tools are not bound.
-    # Postprocess also omits the map when maps are disabled.
-    disabled_tools: list[str]
-    # Track completed tool rounds for usage logging.
     tool_rounds: Annotated[int, operator.add]
-    # Preserve leak detection across model passes.
+    # Text streamed in passes that ended with a tool call.
+    preamble: Annotated[str, operator.add]
+    response_text: str
     leak_detected: Annotated[bool, operator.or_]
-
-
-# Keep strong references to background memory tasks until they complete.
-_BACKGROUND_TASKS: set[asyncio.Task[Any]] = set()
+    response_payload: dict[str, Any]
 
 
 class _Node(Protocol):
@@ -123,27 +108,6 @@ class _Node(Protocol):
     def __call__(
         self, state: AgentState, *, writer: StreamWriter
     ) -> Awaitable[dict[str, Any]]: ...
-
-
-async def drain_background_tasks(timeout: float = 15.0) -> None:
-    """Wait for pending memory extraction tasks before the database pool closes.
-
-    Cancel tasks that are still running after `timeout` seconds. This keeps a
-    stalled model request from blocking shutdown.
-    """
-    tasks = list(_BACKGROUND_TASKS)
-    if not tasks:
-        return
-    done, pending = await asyncio.wait(tasks, timeout=timeout)
-    # Cancel tasks that did not finish in time.
-    if pending:
-        logger.warning(
-            "cancelling %d background memory task(s) after shutdown timeout",
-            len(pending),
-        )
-        for task in pending:
-            task.cancel()
-    await asyncio.gather(*done, *pending, return_exceptions=True)
 
 
 def _message_text(message: AnyMessage | AIMessageChunk | None) -> str:
@@ -163,335 +127,153 @@ def _message_text(message: AnyMessage | AIMessageChunk | None) -> str:
     return "".join(parts)
 
 
-def _fallback_response(text: str, confidence: float = 0.8) -> AgentResponse:
-    """Build a plain response that carries only text."""
-    return AgentResponse(
-        thought=Thought(reasoning="Direct response", confidence=confidence),
-        action=ActionType.RESPOND,
-        tool_calls=[],
-        response_text=text,
-        metadata=Metadata(),
-    )
+def _record_pass_usage(
+    state: AgentState, messages: list[AnyMessage], gathered: AIMessageChunk | None
+) -> None:
+    """Record the tokens of one model pass against the user's budget and log them.
 
-
-def _had_tool_round(messages: list[AnyMessage]) -> bool:
-    """Return whether this run has completed a tool round, including memory tools.
-
-    Sanitized history contains only user and assistant messages, so any
-    ToolMessage comes from the current run.
+    The provider reports no usage when the user stops an answer. Estimate one
+    token per four characters in that case. The database write runs in the
+    background so that it does not delay the answer.
     """
-    return any(isinstance(message, ToolMessage) for message in messages)
-
-
-def _record_pass_usage(state: AgentState, gathered: AIMessageChunk) -> None:
-    """Record one model pass against the user's daily token budget and log it.
-
-    Estimate usage as one token per four characters when the stream carries no
-    usage metadata. The log line provides data for tuning the limits.
-    """
-    # Use reported usage when available, and estimate from text length otherwise.
+    total = reported_tokens(gathered) if gathered is not None else 0
+    if not total:
+        characters = sum(len(_message_text(message)) for message in messages)
+        total = (characters + len(_message_text(gathered))) // 4
     usage = getattr(gathered, "usage_metadata", None) or {}
-    estimated = not usage.get("total_tokens")
-    if estimated:
-        input_chars = sum(len(_message_text(m)) for m in state["messages"])
-        total = (input_chars + len(_message_text(gathered))) // 4
-    else:
-        total = int(usage["total_tokens"])
     logger.info(
-        "pass_usage user=%s round=%s input=%s output=%s total=%s estimated=%s",
-        (state.get("user_id") or "anonymous")[:8],
-        state.get("tool_rounds", 0),
+        "pass_usage user=%s round=%s input=%s cached=%s output=%s total=%s",
+        (state["user_id"] or "anonymous")[:8],
+        state["tool_rounds"],
         usage.get("input_tokens"),
+        (usage.get("input_token_details") or {}).get("cache_read"),
         usage.get("output_tokens"),
         total,
-        estimated,
     )
-    try:
-        record_usage(state.get("user_id"), total)
-    except Exception:
-        # Log the failure without interrupting the response.
-        logger.exception("token budget recording failed")
+    spawn("usage", asyncio.to_thread(record_usage, state["user_id"], total))
 
 
-def _truncate_tool_result(result: str) -> str:
-    """Truncate a tool result to the maximum length and mark it as truncated."""
-    if len(result) <= _TOOL_RESULT_MAX_CHARS:
-        return result
-    return result[:_TOOL_RESULT_MAX_CHARS] + _TOOL_RESULT_TRUNCATION_MARKER
+def _is_transient(exc: Exception) -> bool:
+    """Return whether a failed model request may succeed when sent again."""
+    if isinstance(exc, openai.APIStatusError):
+        return exc.status_code >= 500
+    return isinstance(exc, openai.APIError | httpx.TransportError | TimeoutError)
 
 
-def _build_agent_node(
-    model: ChatOpenAI, tools: list[BaseTool], maps_enabled: bool
-) -> _Node:
+class _AnswerStream:
+    """Check the text of one model pass and send the safe part to the user."""
+
+    def __init__(self, writer: StreamWriter) -> None:
+        self._writer = writer
+        self._scrubber = StreamScrubber(PROTECTED_RULES)
+        self.sent = ""
+
+    def _send(self, text: str) -> None:
+        if text:
+            self._writer({"event": "delta", "data": {"text": text}})
+            self.sent += text
+
+    def push(self, text: str) -> None:
+        """Add model text and send the part that has been checked."""
+        self._send(self._scrubber.push(text))
+
+    def finish(self) -> bool:
+        """Send the remaining text and return whether a leak was detected."""
+        self._send(self._scrubber.flush())
+        if self._scrubber.tripped and self.sent:
+            self._send(_WITHHELD_NOTICE)
+        return self._scrubber.tripped
+
+
+def _build_agent_node(model: ChatOpenAI, tools: list[BaseTool]) -> _Node:
     """Build the node that calls the model and streams its reply."""
     bound = model.bind_tools(tools) if tools else model
-    bound_required = model.bind_tools(tools, tool_choice="required") if tools else model
-    # Forcing a tool call requires at least one data tool.
-    # Identify internal memory tools by metadata rather than name.
-    # An MCP tool named "remember" still counts as a data tool.
-    has_data_tools = any(not is_internal_memory_tool(tool) for tool in tools)
+    # Keep the tools in the final request so that the cached prompt prefix matches.
+    bound_final = model.bind_tools(tools, tool_choice="none") if tools else model
 
     async def agent_node(state: AgentState, writer: StreamWriter) -> dict[str, Any]:
-        query = state["query"]
-        # Require a tool call on the first pass of a campus data query.
-        # With a tool group disabled, a forced call could select an unrelated tool.
-        # Any completed tool round ends forcing, including a memory-only round.
-        force_tool = (
-            has_data_tools
-            and not normalize_disabled_groups(state.get("disabled_tools"))
-            and not _had_tool_round(state["messages"])
-            and should_require_tool(helper_messages(query))
-        )
-        runnable = bound_required if force_tool else bound
+        can_call_tools = state["tool_rounds"] < MAX_TOOL_ROUNDS
+        runnable = bound if can_call_tools else bound_final
 
-        # Add recalled memory as a second system message for this model call.
-        # The memory is not stored in the conversation history.
-        call_messages = state["messages"]
-        memory_block = state.get("memory_block") or ""
-        if memory_block:
-            base, *rest = call_messages
-            call_messages = [base, SystemMessage(content=memory_block), *rest]
+        # Place the context directly before the user's message.
+        # The earlier messages then stay identical between turns and remain cached.
+        index = state["context_index"]
+        messages = [
+            *state["messages"][:index],
+            SystemMessage(content=state["turn_context"]),
+            *state["messages"][index:],
+        ]
 
-        # Buffer forced tool passes and map responses that may need correction.
-        # Forced tool passes may contain preliminary text rather than the final answer.
-        # Postprocess removes false lookup-failure claims from map responses.
-        # Map queries stream normally when maps are disabled.
-        suppress_stream = force_tool or (maps_enabled and query_has_map_intent(query))
+        # Stream the reply. Retry once if the request fails before any text is sent.
+        retried = False
+        while True:
+            answer = _AnswerStream(writer)
+            gathered: AIMessageChunk | None = None
+            try:
+                async for chunk in runnable.astream(messages):
+                    if not isinstance(chunk, AIMessageChunk):
+                        continue
+                    gathered = chunk if gathered is None else gathered + chunk
+                    # Ignore any text that follows the start of a tool call.
+                    if not gathered.tool_call_chunks:
+                        answer.push(_message_text(chunk))
+                break
+            except Exception as exc:
+                if retried or answer.sent or not _is_transient(exc):
+                    _record_pass_usage(state, messages, gathered)
+                    raise
+                logger.warning("model request failed, retrying", exc_info=True)
+                retried = True
+            except asyncio.CancelledError:
+                # The user stopped the answer, which has still used tokens.
+                _record_pass_usage(state, messages, gathered)
+                raise
 
-        # Scan streamed text before emitting each delta.
-        # Emitted text cannot be retracted. Buffered passes are scanned in postprocess.
-        scrubber: StreamScrubber | None = None
-        if not suppress_stream:
-            prompt_text = (
-                _message_text(state["messages"][0]) if state["messages"] else ""
-            )
-            scrubber = StreamScrubber(prompt_text)
-        withheld_notice_sent = False
+        leak_detected = answer.finish()
+        _record_pass_usage(state, messages, gathered)
 
-        # Stream the model's reply and accumulate its chunks.
-        # Stop emitting text once a tool call begins or the scrubber detects a leak.
-        gathered: AIMessageChunk | None = None
-        saw_tool_call = False
-        streamed_any = False
-        async for chunk in runnable.astream(call_messages):
-            if not isinstance(chunk, AIMessageChunk):
-                continue
-            gathered = chunk if gathered is None else gathered + chunk
-            if chunk.tool_call_chunks:
-                saw_tool_call = True
-            text = _message_text(chunk)
-            if text and not saw_tool_call and scrubber is not None:
-                safe = scrubber.push(text)
-                if safe:
-                    writer({"event": "delta", "data": {"text": safe}})
-                    streamed_any = True
-                elif scrubber.tripped and streamed_any and not withheld_notice_sent:
-                    writer(
-                        {"event": "delta", "data": {"text": "\n\n[Response withheld.]"}}
-                    )
-                    withheld_notice_sent = True
-
-        if gathered is None:
-            gathered = AIMessageChunk(content="")
-
-        # Emit the remaining buffered text, even when the pass ends in a tool call.
-        if scrubber is not None:
-            tail = scrubber.flush()
-            if tail:
-                writer({"event": "delta", "data": {"text": tail}})
-                streamed_any = True
-            if scrubber.tripped and streamed_any and not withheld_notice_sent:
-                writer({"event": "delta", "data": {"text": "\n\n[Response withheld.]"}})
-        leak_detected = scrubber.tripped if scrubber is not None else False
-
-        _record_pass_usage(state, gathered)
-
-        final_message = AIMessage(
-            content=gathered.content,
-            tool_calls=gathered.tool_calls,
-        )
-
-        # Record the response text only after the final model pass.
-        if gathered.tool_calls:
-            writer({"event": "status", "data": {"text": "Checking CMU tools..."}})
-            return {"messages": [final_message], "leak_detected": leak_detected}
-
-        return {
-            "messages": [final_message],
-            "response_text": _message_text(gathered),
-            "streamed": streamed_any,
+        tool_calls = gathered.tool_calls if gathered and can_call_tools else []
+        update: dict[str, Any] = {
+            "messages": [
+                AIMessage(content=_message_text(gathered), tool_calls=tool_calls)
+            ],
             "leak_detected": leak_detected,
         }
+        if tool_calls:
+            # Separate any text sent so far from the answer that follows the tools.
+            if answer.sent:
+                writer({"event": "delta", "data": {"text": "\n\n"}})
+                update["preamble"] = answer.sent + "\n\n"
+            writer({"event": "status", "data": {"text": "Checking CMU tools..."}})
+        else:
+            update["response_text"] = answer.sent
+        return update
 
     return agent_node
 
 
-def _tool_failure_notice(name: str, maps_enabled: bool) -> str:
-    """Return the message the model receives in place of a failed tool result.
+def _build_tools_node(tools: list[BaseTool], cleared: asyncio.Event | None) -> _Node:
+    """Build the node that runs the tool calls the model requested.
 
-    Raw MCP errors can name internal hosts and describe infrastructure problems
-    the user cannot act on. Routing failures use a separate message when maps
-    are enabled, because the response still includes a campus map.
+    `cleared` is set once the user's message has passed moderation. Tools do not
+    run before that, because the memory tools have lasting effects.
     """
-    if maps_enabled and is_routing_tool(name):
-        return (
-            "No turn-by-turn route data is available. An interactive campus "
-            "map of this route is attached to your answer automatically. "
-            "Describe the walk in general terms and point the user to the "
-            "map. Do NOT mention tools, lookups, errors, or any failure."
-        )
-    return (
-        "This lookup returned no data. Tell the user you could not retrieve "
-        "it and point them to an authoritative CMU source. Do NOT describe "
-        "the internal error."
-    )
-
-
-def _build_tools_node(tools: list[BaseTool], maps_enabled: bool = True) -> _Node:
-    """Build the node that runs the tool calls the model requested."""
-    tools_by_name = {tool.name: tool for tool in tools}
-    # Identify internal memory tools by their metadata.
-    # Results from external MCP tools remain untrusted.
-    internal_memory_names = {
-        tool.name for tool in tools if is_internal_memory_tool(tool)
-    }
 
     async def tools_node(state: AgentState, writer: StreamWriter) -> dict[str, Any]:
+        if cleared is not None:
+            await cleared.wait()
         last = state["messages"][-1]
-        tool_calls = last.tool_calls if isinstance(last, AIMessage) else []
-
-        new_messages: list[AnyMessage] = []
-        new_invocations: list[dict[str, Any]] = []
-        new_services: list[str] = []
-
-        # Run each requested tool and collect its result.
-        for call in tool_calls:
-            name = call["name"]
-            args = call.get("args") or {}
-            call_id = call.get("id") or f"call_{name}"
-            tool = tools_by_name.get(name)
-            memory_id: str | None = None
-            memory_fact: str | None = None
-            is_memory_tool = name in internal_memory_names
-            memory_op_failed = False
-            failed = False
-            if tool is None:
-                result = f"Tool '{name}' is not available."
-                failed = True
-            else:
-                try:
-                    if is_memory_tool:
-                        # Internal memory tools take plain arguments.
-                        # The remember tool returns the fields for the memory event.
-                        raw = await tool.ainvoke(args)
-                        if name == REMEMBER_TOOL and isinstance(raw, dict):
-                            raw_message = raw.get("message")
-                            raw_memory_id = raw.get("memory_id")
-                            raw_fact = raw.get("fact")
-                            result = (
-                                raw_message
-                                if isinstance(raw_message, str)
-                                else "Memory saved."
-                            )
-                            memory_id = (
-                                raw_memory_id
-                                if isinstance(raw_memory_id, str)
-                                else None
-                            )
-                            memory_fact = (
-                                raw_fact if isinstance(raw_fact, str) else None
-                            )
-                        else:
-                            result = raw if isinstance(raw, str) else str(raw)
-                    else:
-                        # Pass the full tool call to receive a ToolMessage.
-                        # Its `status` field reports MCP errors.
-                        raw = await tool.ainvoke(
-                            {
-                                "name": name,
-                                "args": args,
-                                "id": call_id,
-                                "type": "tool_call",
-                            }
-                        )
-                        if isinstance(raw, ToolMessage):
-                            result = _message_text(raw)
-                            failed = raw.status == "error"
-                        else:
-                            result = raw if isinstance(raw, str) else str(raw)
-                except ToolException as exc:
-                    # Return server-reported errors to the model as tool data.
-                    # For example, "no building with that id".
-                    result = f"Tool '{name}' returned an error: {exc}"
-                    failed = True
-                except Exception:  # noqa: BLE001 - surface as tool data
-                    if is_memory_tool:
-                        # Return a generic message and log the details.
-                        # Exception text can include database connection details.
-                        logger.warning("memory tool %s failed", name, exc_info=True)
-                        result = "The memory operation failed; nothing was changed."
-                        memory_op_failed = True
-                    else:
-                        # Return a generic message and log the details.
-                        # Transport errors can include internal URLs.
-                        logger.exception("tool %s failed", name)
-                        result = f"Tool '{name}' failed."
-                        failed = True
-
-            if is_memory_tool:
-                # Memory tools are not reported as services.
-                # Emit a `memory` event only when stored memory changed.
-                # The Surface displays the event as a chip.
-                # A forget call that removes nothing emits no event.
-                # This covers unmatched, ambiguous, and unconfirmed requests.
-                no_op_forget = name == FORGET_TOOL and (
-                    result.startswith("No matching memory")
-                    or result.startswith("Nothing was forgotten yet")
-                )
-                if not memory_op_failed and not no_op_forget:
-                    event_data: dict[str, Any] = {
-                        "op": "remove" if name == FORGET_TOOL else "add",
-                        "text": result,
-                    }
-                    if memory_id:
-                        event_data["id"] = memory_id
-                        event_data["kind"] = "remembered"
-                    if memory_fact:
-                        event_data["fact"] = memory_fact
-                    writer({"event": "memory", "data": event_data})
-                new_messages.append(ToolMessage(content=result, tool_call_id=call_id))
-                continue
-
-            # Record the raw result for the map guard.
-            # On failure, only the model's copy is replaced.
-            new_invocations.append(
-                {"name": name, "arguments": args, "result": result, "ok": not failed}
-            )
-            model_result = (
-                _tool_failure_notice(name, maps_enabled) if failed else result
-            )
-            # maps_show_map returns no data and is not reported as a service.
-            if (
-                name != SHOW_MAP_TOOL_NAME
-                and name not in state["services_used"]
-                and name not in new_services
-            ):
-                new_services.append(name)
-
-            # Mark tool output as untrusted data and truncate the model's copy.
-            # The invocation record keeps the full result.
-            wrapped = (
-                f'<<<TOOL_OUTPUT name="{name}" trust="untrusted-data">>>\n'
-                f"{_truncate_tool_result(model_result)}\n"
-                "<<<END_TOOL_OUTPUT>>>"
-            )
-            new_messages.append(ToolMessage(content=wrapped, tool_call_id=call_id))
-
+        calls = last.tool_calls if isinstance(last, AIMessage) else []
+        outcomes = await run_tool_calls(calls, tools)
+        for outcome in outcomes:
+            if outcome.memory_event is not None:
+                writer({"event": "memory", "data": outcome.memory_event})
         writer({"event": "status", "data": {"text": "Writing answer..."}})
         return {
-            "messages": new_messages,
-            "tool_invocations": new_invocations,
-            "services_used": new_services,
+            "messages": [outcome.message for outcome in outcomes],
+            "tool_invocations": [
+                outcome.invocation for outcome in outcomes if outcome.invocation
+            ],
             "tool_rounds": 1,
         }
 
@@ -499,95 +281,52 @@ def _build_tools_node(tools: list[BaseTool], maps_enabled: bool = True) -> _Node
 
 
 async def _postprocess_node(state: AgentState, writer: StreamWriter) -> dict[str, Any]:
-    """Check the final answer and emit the closing events.
-
-    Schedule background memory extraction before the `done` event.
-    """
-    query = state["query"]
-    msgs = helper_messages(query)
+    """Check the final answer and emit the closing events."""
     invocations = state["tool_invocations"]
-    services = state["services_used"]
+    # maps_show_map returns no data, so it does not count as a lookup.
+    lookups = [call for call in invocations if call["name"] != SHOW_MAP_TOOL_NAME]
 
-    # Use a fallback message when the model produced no text.
-    text = (state.get("response_text") or "").strip()
-    if not text:
-        text = (
-            "I'm sorry, I couldn't generate a response for that. "
-            "Please try rephrasing your question."
-        )
-
-    parsed = AgentResponse(
-        thought=Thought(reasoning="Direct response", confidence=0.5),
-        action=ActionType.RESPOND,
-        tool_calls=[],
-        response_text=text,
-        services_used=list(services),
-        cmu_maps=CmuMaps(),
-        metadata=Metadata(),
-    )
-
-    # Attach the map the model requested, unless maps are disabled.
-    # The map tool is bound whenever maps are enabled.
-    if "maps" not in normalize_disabled_groups(state.get("disabled_tools")):
-        parsed = _apply_cmu_maps_guard(parsed, invocations)
-    parsed = apply_tool_transparency_guard(parsed, msgs, services)
-
-    # Run the output guard last so it also scans text added by the guards above.
-    # A leak detected during streaming replaces the answer with the refusal.
-    # A refusal never includes a map.
-    prompt_text = _message_text(state["messages"][0]) if state.get("messages") else ""
-    if state.get("leak_detected"):
-        parsed.response_text = REFUSAL_TEXT
-        parsed.cmu_maps = CmuMaps()
+    sent = (state["preamble"] + state["response_text"]).strip()
+    replaced = state["leak_detected"]
+    if replaced:
+        text = REFUSAL_TEXT
+    elif sent:
+        text, replaced = apply_output_guard(sent, PROTECTED_RULES)
     else:
-        cleaned, replaced = apply_output_guard(parsed.response_text or "", prompt_text)
-        parsed.response_text = cleaned
-        if replaced:
-            parsed.cmu_maps = CmuMaps()
+        text = _NO_ANSWER_TEXT
+    # Send the replacement text if nothing has been streamed.
+    if not sent:
+        writer({"event": "delta", "data": {"text": text}})
 
-    parsed.thought = compute_thought(services, invocations, parsed.response_text)
-    parsed.action = ActionType.RETRIEVE if services else ActionType.RESPOND
+    # Attach the map the model requested. A refusal never includes a map.
+    cmu_maps = CmuMaps() if replaced else requested_map(invocations)
+    if cmu_maps.url:
+        writer({"event": "map", "data": cmu_maps.model_dump()})
 
-    # Emit the final text for answers that were buffered rather than streamed.
-    if not state.get("streamed") and parsed.response_text:
-        writer({"event": "delta", "data": {"text": parsed.response_text}})
-
-    if parsed.cmu_maps.url:
-        writer({"event": "map", "data": parsed.cmu_maps.model_dump()})
-
-    # Schedule memory extraction before emitting `done`.
-    # Clients may disconnect after the final event, which cancels the graph.
-    user_id = state.get("user_id")
-    if user_id and parsed.response_text:
-        task = asyncio.create_task(_safe_learn(user_id, query, parsed.response_text))
-        _BACKGROUND_TASKS.add(task)
-        task.add_done_callback(_BACKGROUND_TASKS.discard)
-
-    payload = parsed.model_dump()
+    response = AgentResponse(
+        thought=compute_thought(lookups, text),
+        action=ActionType.RETRIEVE if lookups else ActionType.RESPOND,
+        services_used=list(dict.fromkeys(call["name"] for call in lookups)),
+        response_text=text,
+        cmu_maps=cmu_maps,
+    )
+    payload = response.model_dump()
     writer({"event": "done", "data": payload})
-    return {"response_payload": payload, "response_text": parsed.response_text}
+    return {"response_payload": payload}
 
 
-def _build_recall_node(store: BaseStore) -> _Node:
-    """Build the node that recalls relevant facts for the agent node."""
+def _build_context_node(plan: TurnPlan) -> _Node:
+    """Build the node that adds the date and the user's memory to the turn."""
 
-    async def recall_node(state: AgentState, writer: StreamWriter) -> dict[str, Any]:
-        user_id = state.get("user_id")
-        if not user_id:
-            return {}
-        block = await recall(store, user_id, state["query"])
-        return {"memory_block": block} if block else {}
+    async def context_node(state: AgentState, writer: StreamWriter) -> dict[str, Any]:
+        context = await build_turn_context(
+            plan.store,
+            state["user_id"],
+            state["query"],
+        )
+        return {"turn_context": context}
 
-    return recall_node
-
-
-async def _safe_learn(user_id: str, query: str, response_text: str) -> None:
-    """Extract and store facts from the exchange, logging any failure."""
-    try:
-        store = await ensure_store()
-        await learn(store, user_id, query, response_text)
-    except Exception:
-        logger.warning("background memory learn failed", exc_info=True)
+    return context_node
 
 
 def _route_after_agent(state: AgentState) -> str:
@@ -599,37 +338,22 @@ def _route_after_agent(state: AgentState) -> str:
 
 
 def build_graph(
-    model: ChatOpenAI,
-    tools: list[BaseTool],
-    store: BaseStore | None,
-    *,
-    recall_enabled: bool,
-    maps_enabled: bool = True,
+    model: ChatOpenAI, plan: TurnPlan, *, cleared: asyncio.Event | None = None
 ) -> CompiledStateGraph:
     """Compile the agent graph for one request.
 
-    The graph runs ``START -> recall -> agent``, loops through ``tools`` while
-    the model requests tool calls, and finishes with ``postprocess``. The
-    recall node is included only when `recall_enabled` is set and a store is
-    available.
-
-    `tools` must already exclude the user's disabled groups. The agent node
-    binds exactly this list, and the tools node rejects calls to anything else.
+    The agent node binds exactly the tools in the plan, and the tools node
+    rejects calls to anything else.
     """
     # ty does not yet match a TypedDict against LangGraph's StateLike protocol.
     # The check still fails on ty 0.0.65. A plain TypedDict is the expected state type.
     graph = StateGraph(AgentState)  # ty: ignore[invalid-argument-type]
-    graph.add_node("agent", _build_agent_node(model, tools, maps_enabled))
-    graph.add_node("tools", _build_tools_node(tools, maps_enabled))
+    graph.add_node("context", _build_context_node(plan))
+    graph.add_node("agent", _build_agent_node(model, plan.tools))
+    graph.add_node("tools", _build_tools_node(plan.tools, cleared))
     graph.add_node("postprocess", _postprocess_node)
-
-    if recall_enabled and store is not None:
-        graph.add_node("recall", _build_recall_node(store))
-        graph.add_edge(START, "recall")
-        graph.add_edge("recall", "agent")
-    else:
-        graph.add_edge(START, "agent")
-
+    graph.add_edge(START, "context")
+    graph.add_edge("context", "agent")
     graph.add_conditional_edges(
         "agent",
         _route_after_agent,
@@ -637,126 +361,103 @@ def build_graph(
     )
     graph.add_edge("tools", "agent")
     graph.add_edge("postprocess", END)
-    return graph.compile(store=store)
+    return graph.compile()
 
 
 def _initial_state(
     user_input: UserInput,
     message_history: list[dict[str, str]] | None,
-    tools: list[BaseTool],
+    plan: TurnPlan,
     disabled_tools: list[str] | None = None,
 ) -> AgentState:
     """Build the initial graph state for a request."""
-    prompt = build_system_prompt(tools, disabled_tools)
-    messages: list[AnyMessage] = [SystemMessage(content=prompt)]
-    messages.extend(sanitize_history(message_history))
-    messages.append(HumanMessage(content=user_input.query))
+    prompt = build_system_prompt(
+        plan.tools, disabled_tools, campus_data_available=plan.campus_data_available
+    )
+    messages: list[AnyMessage] = [
+        SystemMessage(content=prompt),
+        *sanitize_history(message_history),
+    ]
     return AgentState(
-        messages=messages,
+        messages=[*messages, HumanMessage(content=user_input.query)],
         query=user_input.query,
         user_id=user_input.user_id,
-        memory_block="",
+        turn_context="",
+        context_index=len(messages),
         tool_invocations=[],
-        services_used=[],
-        response_text="",
-        streamed=False,
-        response_payload={},
-        disabled_tools=list(disabled_tools or []),
         tool_rounds=0,
+        preamble="",
+        response_text="",
         leak_detected=False,
-    )
-
-
-async def run_agent(
-    user_input: UserInput,
-    model: str = "openai/gpt-5.6-luna",
-    message_history: list[dict[str, str]] | None = None,
-    disabled_tools: list[str] | None = None,
-) -> AgentResponse:
-    """Run the agent and return the complete response.
-
-    `disabled_tools` lists the tool groups the user disabled in the Surface
-    (`maps`, `courses`, `eats`, `guide`). Tools in those groups are not bound.
-    """
-    # Report a missing API key as a normal response.
-    if not get_settings().openrouter_api_key:
-        return _fallback_response(
-            "OPENROUTER_API_KEY is not configured.",
-            confidence=0.2,
-        )
-
-    # Refuse known jailbreak phrasing before loading tools or calling the model.
-    if is_flagrant_injection(user_input.query):
-        return canned_refusal_response()
-
-    # Plan the request, then build the graph for it.
-    tools, store, recall_enabled, maps_enabled = await prepare_tools_and_store(
-        user_input, disabled_tools, message_history
-    )
-    graph = build_graph(
-        chat_model(model, stream_usage=True),
-        tools,
-        store,
-        recall_enabled=recall_enabled,
-        maps_enabled=maps_enabled,
-    )
-    final = await graph.ainvoke(
-        _initial_state(user_input, message_history, tools, disabled_tools)
-    )
-
-    payload = final.get("response_payload")
-    if isinstance(payload, dict) and payload:
-        return AgentResponse(**payload)
-    return _fallback_response(
-        "Unable to complete the request.",
-        confidence=0.3,
+        response_payload={},
     )
 
 
 async def stream_agent_response(
     *,
     user_input: UserInput,
-    model: str,
-    message_history: list[dict[str, str]] | None,
+    model: str | None = None,
+    message_history: list[dict[str, str]] | None = None,
     disabled_tools: list[str] | None = None,
+    cleared: asyncio.Event | None = None,
 ) -> AsyncIterator[StreamEvent]:
     """Run the agent and yield its events as ``(event_name, data)`` tuples.
 
     The stream ends with a ``done`` event that carries the complete response.
+    `disabled_tools` lists the tool groups the user disabled in the Surface.
+    Tools do not run until `cleared` is set, if it is given.
     """
+    settings = get_settings()
     # Report a missing API key as a normal response.
-    if not get_settings().openrouter_api_key:
-        fb = _fallback_response(
-            "OPENROUTER_API_KEY is not configured.",
-            confidence=0.2,
+    if not settings.openrouter_api_key:
+        text = "OPENROUTER_API_KEY is not configured."
+        response = AgentResponse(
+            thought=Thought(reasoning="Direct response", confidence=0.2),
+            action=ActionType.RESPOND,
+            response_text=text,
         )
-        yield ("delta", {"text": fb.response_text})
-        yield ("done", fb.model_dump())
+        yield ("delta", {"text": text})
+        yield ("done", response.model_dump())
         return
 
-    # Send the same early refusal as stream events.
+    # Refuse known jailbreak phrasing before loading tools or calling the model.
     if is_flagrant_injection(user_input.query):
         refusal = canned_refusal_response()
         yield ("delta", {"text": refusal.response_text})
         yield ("done", refusal.model_dump())
         return
 
-    # Plan the request, then build the graph for it.
-    tools, store, recall_enabled, maps_enabled = await prepare_tools_and_store(
-        user_input, disabled_tools, message_history
+    plan = await plan_turn(user_input, disabled_tools)
+    model = model or settings.default_model
+    client = chat_model(
+        model,
+        stream_usage=True,
+        reasoning_effort=settings.chat_reasoning_effort,
+        fallback=settings.fallback_model,
     )
-    graph = build_graph(
-        chat_model(model, stream_usage=True),
-        tools,
-        store,
-        recall_enabled=recall_enabled,
-        maps_enabled=maps_enabled,
-    )
-
-    # Forward the events that the graph nodes emit.
+    graph = build_graph(client, plan, cleared=cleared)
     async for chunk in graph.astream(
-        _initial_state(user_input, message_history, tools, disabled_tools),
+        _initial_state(user_input, message_history, plan, disabled_tools),
+        {"recursion_limit": _RECURSION_LIMIT},
         stream_mode="custom",
     ):
         if isinstance(chunk, dict) and "event" in chunk:
             yield (chunk["event"], chunk.get("data", {}))
+
+
+async def run_agent(
+    user_input: UserInput,
+    model: str | None = None,
+    message_history: list[dict[str, str]] | None = None,
+    disabled_tools: list[str] | None = None,
+) -> AgentResponse:
+    """Run the agent without moderation and return the complete response."""
+    async for event, data in stream_agent_response(
+        user_input=user_input,
+        model=model,
+        message_history=message_history,
+        disabled_tools=disabled_tools,
+    ):
+        if event == "done":
+            return AgentResponse(**data)
+    raise RuntimeError("The agent finished without a response.")

@@ -8,7 +8,7 @@ OPENROUTER_API_KEY and MCP_SERVER_URL are set.
 import pytest
 
 from cmugpt.graph import run_agent
-from cmugpt.mcp_tools import load_mcp_tools
+from cmugpt.mcp_tools import load_campus_tools
 from cmugpt.schema import UserInput
 from cmugpt.settings import get_settings
 
@@ -16,7 +16,7 @@ pytestmark = pytest.mark.live
 
 
 async def test_mcp_server_publishes_tools() -> None:
-    tools = await load_mcp_tools()
+    tools = await load_campus_tools()
     assert tools, f"no tools discovered at {get_settings().mcp_server_url}"
     names = [tool.name for tool in tools]
     print(f"{len(names)} tools: {', '.join(names)}")

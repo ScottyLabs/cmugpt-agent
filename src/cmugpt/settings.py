@@ -53,10 +53,20 @@ class Settings(BaseSettings):
         "openai/gpt-5.6-luna,deepseek/deepseek-v4-pro,minimax/minimax-m3,"
         "z-ai/glm-5.2,google/gemini-3.5-flash-lite"
     )
+    # Model used when a request does not name one.
+    default_model: str = "openai/gpt-5.6-luna"
+    # Model OpenRouter uses when the requested one is unavailable, or empty for none.
+    fallback_model: str = "google/gemini-3.5-flash-lite"
+    # Reasoning effort for chat answers, or empty for the model's own default.
+    # More reasoning delays the first visible text.
+    chat_reasoning_effort: str = "low"
     title_model: str = "qwen/qwen3.7-flash"
     memory_extraction_model: str = "qwen/qwen3.7-flash"
     # SQLite file that stores per-user daily token usage.
     token_usage_db: str = "/tmp/cmugpt_token_usage.sqlite3"
+    # Address of CMU Maps, which the map links point to.
+    # Keep in sync with CMU_MAPS_ORIGIN in the Surface, which rejects other addresses.
+    cmu_maps_url: str = "https://cmumaps.com"
     port: int = 5055
     # Public URL of this deployment. Kennel sets APP_URL in every deployment.
     app_url: str = ""

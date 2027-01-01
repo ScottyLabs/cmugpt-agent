@@ -1,24 +1,31 @@
 """Input and output moderation using OpenAI's moderation endpoint.
 
-User messages are screened before the agent runs, and finished answers are
-screened before the final payload is returned. A flagged answer is replaced.
+User messages are screened while the agent prepares its answer, and nothing is
+sent to the user before the message has passed. Finished answers are screened
+before the final payload is returned. A flagged answer is replaced.
 Self-harm categories take priority and return campus support resources instead
 of a refusal.
 """
 
+import asyncio
+import hashlib
 import logging
+import time
 from typing import NamedTuple
 
-import httpx
-
+from . import openai_api
 from .schema import ActionType, AgentResponse, Metadata, Thought
 from .settings import get_settings
 
 logger = logging.getLogger(__name__)
 
-_MODERATION_URL = "https://api.openai.com/v1/moderations"
 _MODERATION_MODEL = "omni-moderation-latest"
 _TIMEOUT_SECONDS = 4.0
+
+# Time to reuse the verdict for a text, in seconds.
+# The first message of a chat is checked for both the answer and the chat title.
+_VERDICT_TTL_SECONDS = 120.0
+_MAX_CACHED_VERDICTS = 1_000
 
 ALLOW = "allow"
 REFUSE = "refuse"
@@ -84,37 +91,62 @@ def _exceeded(scores: dict, thresholds: dict[str, float]) -> list[str]:
     return flagged
 
 
+# Running and recent checks by the hash of the endpoint and text.
+# Each entry has the time at which it expires.
+_verdicts: dict[str, tuple[float, asyncio.Task[Verdict | None]]] = {}
+
+
 async def moderate_text(text: str) -> Verdict:
     """Classify ``text`` with the moderation endpoint.
 
-    Returns ALLOW if the API key is unset, the text is empty, or the request
-    fails.
+    Requests for the same text share one check. Returns ALLOW if the API key is
+    unset, the text is empty, or the request fails.
     """
-    settings = get_settings()
-    api_key = settings.openai_api_key
-    if not api_key or not text.strip():
+    text = text.strip()
+    if not text or not get_settings().openai_api_key:
         return _ALLOW_VERDICT
-    base_url = settings.openai_base_url.rstrip("/")
-    url = f"{base_url}/moderations" if base_url else _MODERATION_URL
+    now = time.monotonic()
+    key = hashlib.sha256(f"{openai_api.base_url()}\n{text}".encode()).hexdigest()
+    cached = _verdicts.get(key)
+    if (
+        cached is not None
+        and cached[0] > now
+        and cached[1].get_loop() is asyncio.get_running_loop()
+    ):
+        check = cached[1]
+    else:
+        if len(_verdicts) >= _MAX_CACHED_VERDICTS:
+            _verdicts.clear()
+        check = asyncio.create_task(_classify(text))
+        _verdicts[key] = (now + _VERDICT_TTL_SECONDS, check)
+    # Shield the check, because another request may be waiting for it.
+    verdict = await asyncio.shield(check)
+    if verdict is None:
+        # Do not reuse a failed check.
+        _verdicts.pop(key, None)
+        return _ALLOW_VERDICT
+    return verdict
+
+
+async def _classify(text: str) -> Verdict | None:
+    """Request a verdict for the text, or return None if the request fails."""
     try:
-        async with httpx.AsyncClient(timeout=_TIMEOUT_SECONDS) as client:
-            res = await client.post(
-                url,
-                headers={"Authorization": f"Bearer {api_key}"},
-                json={"model": _MODERATION_MODEL, "input": text},
-            )
-        # Allow the text if the response is missing or malformed.
+        res = await openai_api.post(
+            "moderations",
+            {"model": _MODERATION_MODEL, "input": text},
+            timeout=_TIMEOUT_SECONDS,
+        )
         if res.status_code != 200:
             logger.warning("moderation: OpenAI returned %s, allowing", res.status_code)
-            return _ALLOW_VERDICT
+            return None
         results = res.json().get("results")
         if not isinstance(results, list) or not results:
             logger.warning("moderation: unexpected response shape, allowing")
-            return _ALLOW_VERDICT
+            return None
         scores = results[0].get("category_scores")
         if not isinstance(scores, dict):
             logger.warning("moderation: unexpected response shape, allowing")
-            return _ALLOW_VERDICT
+            return None
         # Self-harm categories take priority over refusals.
         self_harm = _exceeded(scores, _SELF_HARM_THRESHOLDS)
         if self_harm:
@@ -124,8 +156,8 @@ async def moderate_text(text: str) -> Verdict:
             return Verdict(REFUSE, refuse)
         return _ALLOW_VERDICT
     except Exception as exc:  # noqa: BLE001 - moderation must never break a turn
-        logger.warning("moderation: check failed (%s), allowing", exc)
-        return _ALLOW_VERDICT
+        logger.warning("moderation: check failed (%s), allowing", type(exc).__name__)
+        return None
 
 
 def _canned_response(text: str) -> AgentResponse:

@@ -11,7 +11,7 @@ Bark has two services:
 - The Surface ([cmugpt-surface](https://git.cmu.dev/ScottyLabs/cmugpt-surface)) is the web application and its server. It authenticates users, stores chats, and forwards each message to the Agent.
 - The Agent (this repository) answers each message. It runs a LangGraph agent that calls models through OpenRouter and uses the campus tools the question needs. The checked answer is streamed back to the Surface.
 
-Campus data comes from the CMU MCP server ([mcp-server](https://git.cmu.dev/ScottyLabs/mcp-server)), which provides tools for maps, courses, dining, and the student guide over the Model Context Protocol. OpenAI provides the embeddings for memory search and the moderation endpoint. User memory is stored in PostgreSQL with the pgvector extension.
+Campus data comes from the CMU MCP server ([mcp-server](https://git.cmu.dev/ScottyLabs/mcp-server)), which provides tools for maps, courses, dining, the student guide, and PRT buses over the Model Context Protocol. OpenAI provides the embeddings for memory search and the moderation endpoint. User memory is stored in PostgreSQL, which needs the pgvector extension.
 
 ```mermaid
 flowchart TB
@@ -35,13 +35,14 @@ flowchart TB
 
 ## Request lifecycle
 
-Each request goes through five stages:
+Each request goes through six stages:
 
-1. Validation. The Surface sends the message, the chat history, and a hashed user identifier. The Agent checks the request size and the user's daily token budget, then screens the message with OpenAI's moderation endpoint. No model is called until these checks pass.
-1. Planning. `planning.py` selects the tool groups needed for the request and determines whether memory should be recalled. General conversation does not require campus data tools. The map tool is bound whenever maps are enabled, so the model can decide whether an answer needs a map.
-1. Execution. `graph.py` runs the LangGraph graph. The graph recalls relevant facts about the user, then alternates between model calls and tool calls until the model produces a final answer. Tool output is marked as untrusted data, and the system prompt tells the model not to follow instructions in it.
-1. Verification. `guards.py` and the `maps/` package check the finished answer without calling a model. Secrets are redacted, and an answer that leaks the system prompt is replaced. The map request is validated against the building catalog, and false claims about failed lookups or tool use are corrected.
-1. Delivery. The answer is streamed to the Surface as Server-Sent Events. After the answer is complete, a background task extracts facts about the user from the exchange and stores them for later conversations.
+1. Validation. The Surface sends the message, the chat history, and a hashed user identifier. The Agent checks the request size and the user's daily token budget. No model is called until these checks pass.
+1. Moderation. `turn.py` screens the message with OpenAI's moderation endpoint while the agent prepares its answer, so the check adds little or no delay. Nothing is sent to the user and no tool runs until the message has passed.
+1. Preparation. `planning.py` loads the campus tools, opens the memory store, and limits the length of the chat history. Every request receives all the tools except the groups the user has disabled, and the model decides which ones to call. All requests share one MCP session, which `mcp_client.py` keeps open.
+1. Execution. `graph.py` runs the LangGraph graph. The graph adds the current date and the facts stored about the user, then alternates between model calls and tool calls until the model produces a final answer. Campus tools requested together run in parallel, and the model must answer after six rounds of tool calls. Tool output is marked as untrusted data, and the system prompt tells the model not to follow instructions in it.
+1. Verification. `guards.py` checks the text as the model writes it. An answer that exposes a secret or copies a long passage of the system prompt is withheld. The `maps/` package validates the map request against the building catalog, and the complete answer is moderated before the final response is sent.
+1. Delivery. The answer is streamed to the Surface as Server-Sent Events. After the answer is complete, a background task extracts facts about the user from the exchange. It stores new facts for later conversations and corrects the ones that are out of date.
 
 Memory contains only facts extracted from conversations and facts a user asks Bark to remember. Raw chat messages are not stored. Users can view and delete their facts through the Surface, and each user's memory is stored in a separate namespace.
 
@@ -63,16 +64,21 @@ cmugpt-agent/
 │   │
 │   ├── settings.py             # Environment variables
 │   ├── schema.py               # Request and response models
-│   ├── planning.py             # Tool and memory selection for each request
+│   ├── turn.py                 # One chat turn: moderation, the agent, and learning
+│   ├── planning.py             # Tools, memory, and history for each request
 │   ├── graph.py                # LangGraph control flow
 │   ├── prompts.py              # System prompt construction
 │   ├── llm.py                  # OpenRouter model clients
-│   ├── mcp_tools.py            # MCP tool discovery and group filtering
+│   ├── mcp_client.py           # Shared MCP session and tool list
+│   ├── mcp_tools.py            # Campus tools and group filtering
+│   ├── tool_execution.py       # Parallel tool calls, time limits, and failures
 │   ├── guards.py               # Deterministic output checks
 │   ├── moderation.py           # OpenAI moderation for input and output
+│   ├── openai_api.py           # Shared client for moderation and embeddings
 │   ├── relay.py                # OpenAI relay for staging and preview deployments
 │   ├── token_limits.py         # Per-user daily token budget (SQLite)
 │   ├── title.py                # Chat title generation
+│   ├── background.py           # Tasks that finish after the response
 │   │
 │   ├── memory/                 # Per-user long-term memory
 │   │   ├── store.py            #   LangGraph store: PostgreSQL with pgvector, or in-memory
@@ -185,7 +191,7 @@ The service is configured through environment variables, which `settings.py` loa
 | Variable | Purpose |
 | -- | -- |
 | `OPENROUTER_API_KEY` | OpenRouter key for chat, memory extraction, and chat titles. Required to answer requests |
-| `OPENAI_API_KEY` | OpenAI key for memory embeddings and moderation. If unset, recall orders facts by recency and moderation is skipped. Staging and preview deployments store the relay token here instead |
+| `OPENAI_API_KEY` | OpenAI key for memory embeddings and moderation. If unset, moderation is skipped, and users with more than 40 facts get their most recent facts instead of the most relevant ones. Staging and preview deployments store the relay token here instead |
 | `OPENAI_BASE_URL` | Base URL for embedding and moderation requests. If unset, requests go directly to OpenAI. The `staging` and `preview` profiles set it to the production relay |
 | `OPENAI_RELAY_TOKEN` | Token that staging and preview deployments use to authenticate with the relay. Only the `prod` profile sets it. If unset, the relay forwards no requests |
 | `RELAY_REQUESTS_PER_MINUTE` | Requests the relay forwards per minute, across all clients. Default `60`. Deployments use the default, because `secretspec.toml` does not declare it |
@@ -199,9 +205,13 @@ The service is configured through environment variables, which `settings.py` loa
 | `PORT` | Listening port. Default `5055` |
 | `APP_URL` | Public URL of the deployment. Kennel sets it, and pull request previews use it to build their link to Surface staging |
 | `COMMIT_HASH` | Commit of the deployed build. Kennel sets it, and `/api/health` reports it |
+| `DEFAULT_MODEL` | Model for requests that do not name one. Default `openai/gpt-5.6-luna` |
+| `FALLBACK_MODEL` | Model OpenRouter uses when the requested one is unavailable. Default `google/gemini-3.5-flash-lite`. Set it to an empty value to disable the fallback |
+| `CHAT_REASONING_EFFORT` | OpenRouter reasoning effort for chat answers. Default `low`. Higher levels delay the first visible text. If empty, each model uses its own default |
 | `TITLE_MODEL` | Model for chat titles. Default `qwen/qwen3.7-flash` |
 | `MEMORY_EXTRACTION_MODEL` | Model for background fact extraction. Default `qwen/qwen3.7-flash` |
 | `TOKEN_USAGE_DB` | SQLite file for daily token usage. Default `/tmp/cmugpt_token_usage.sqlite3` |
+| `CMU_MAPS_URL` | Address of CMU Maps, used to build map links. Default `https://cmumaps.com`. It must match `CMU_MAPS_ORIGIN` in the Surface, which rejects other addresses |
 
 Production does not use a `.env` file. Its `AGENT_SHARED_SECRET` is set so that only the Surface can call the service (see [Deployment](#deployment)).
 
@@ -241,10 +251,10 @@ curl -s localhost:5055/api/health
 ```
 
 ```json
-{"status":"ok","commit":null,"memory":{"backend":"postgres","initialized":true,"semantic_search":true,"embedding_model":"text-embedding-3-large","ready":true}}
+{"status":"ok","commit":null,"memory":{"backend":"postgres","initialized":true,"semantic_search":true,"embedding_model":"text-embedding-3-large","ready":true},"campus_tools":{"configured":true,"connected":true,"count":28}}
 ```
 
-`commit` is the deployed commit, or `null` when `COMMIT_HASH` is unset, as in local development. `backend` is `in-memory` when `DATABASE_URL` is unset, and `semantic_search` is `false` when `OPENAI_API_KEY` is unset. If the memory store cannot be queried, the endpoint returns HTTP 503 with `"status": "degraded"`.
+`commit` is the deployed commit, or `null` when `COMMIT_HASH` is unset, as in local development. `backend` is `in-memory` when `DATABASE_URL` is unset, and `semantic_search` is `false` when `OPENAI_API_KEY` is unset. `campus_tools` shows whether the MCP session is open and how many tools the server publishes. An MCP outage does not change the status, because the service still answers without campus data. If the memory store cannot be queried, the endpoint returns HTTP 503 with `"status": "degraded"`.
 
 ## API
 
@@ -278,9 +288,9 @@ Request fields for `/agent/respond` and `/agent/respond/stream`:
 | -- | -- |
 | `query` | The user's message. Required, up to 8,000 characters |
 | `user_id` | Identifies the user for memory and the token budget. The Surface sends a hash of the authenticated user |
-| `message_history` | Earlier messages as `{"role", "content"}` objects. Only the last 40 are used |
-| `model` | OpenRouter model identifier. Default `openai/gpt-5.6-luna` |
-| `disabled_tools` | Tool groups the user has disabled: `maps`, `courses`, `eats`, `guide` |
+| `message_history` | Earlier messages as `{"role", "content"}` objects. The most recent ones are used, up to 40 messages and 60,000 characters in total. Each message is cut off after 8,000 characters |
+| `model` | OpenRouter model identifier. Must be in `ALLOWED_MODELS`. If omitted, `DEFAULT_MODEL` is used |
+| `disabled_tools` | Tool groups the user has disabled: `maps`, `courses`, `eats`, `guide`, `bus` |
 
 The streaming endpoint sends several types of events. `status` events report progress while tools run, and `delta` events carry the answer text as it is generated. A `map` event is sent when the answer includes a campus map, and a `memory` event when a fact is saved or removed. The stream ends with a `done` event that contains the complete response, or with an `error` event if the request fails.
 
@@ -295,9 +305,9 @@ uv run pytest evals              # live evaluations
 
 The unit tests in `tests/unit/` run offline with stubbed model responses. With an empty `DATABASE_URL`, they use an in-memory store and need neither API keys nor a running PostgreSQL instance.
 
-The live evaluations in `evals/` send real questions to the configured model and MCP server. They cover tool use, prompt injection attempts, requests the agent should decline, and fabricated details.
+The live evaluations in `evals/` send real questions to the configured model and MCP server. They cover tool use, prompt injection attempts, requests the agent should decline, and fabricated details. `test_tool_selection.py` checks which tools the model chooses for a set of campus and general questions, and it passes when at least 90% of the choices are correct.
 
-The evaluations require `OPENROUTER_API_KEY` and `MCP_SERVER_URL` and are skipped when either is unset. Because they make external API requests, they may incur costs and are not part of the default `pytest` run. Run them when you change prompts or tool selection.
+The evaluations require `OPENROUTER_API_KEY` and `MCP_SERVER_URL` and are skipped when either is unset. Because they make external API requests, they may incur costs and are not part of the default `pytest` run. Run them when you change the prompts, the tools, or the default model.
 
 ## Development
 

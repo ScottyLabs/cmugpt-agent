@@ -1,7 +1,10 @@
 """Authentication and request checks shared by the routes."""
 
+import json
 import secrets
+from collections.abc import Mapping
 from http import HTTPStatus
+from typing import Any
 
 from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -9,7 +12,8 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from cmugpt.settings import get_settings
 
 # Maximum request body size. Uvicorn sets no default limit.
-_MAX_BODY_BYTES = 256 * 1024
+# The Surface sends up to 200 messages of up to 8,000 characters each.
+_MAX_BODY_BYTES = 4 * 1024 * 1024
 
 
 # Bearer token authentication for the agent and memory routes.
@@ -52,14 +56,31 @@ def require_shared_secret(
         )
 
 
-def reject_oversized_body(request: Request) -> None:
-    """Reject requests whose Content-Length exceeds the body size limit.
+async def read_json_object(request: Request) -> Mapping[str, Any]:
+    """Read the request body as a JSON object.
 
-    Call this before parsing the body.
+    Raise HTTP 413 once the body exceeds the size limit, and HTTP 400 if it is
+    not a JSON object. The size is counted while reading, because a chunked
+    request has no Content-Length header.
     """
-    length = request.headers.get("content-length")
-    if length is not None and length.isdigit() and int(length) > _MAX_BODY_BYTES:
+    body = bytearray()
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > _MAX_BODY_BYTES:
+            raise HTTPException(
+                status_code=HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                detail=f"Request body must be at most {_MAX_BODY_BYTES} bytes.",
+            )
+    try:
+        payload = json.loads(body)
+    except ValueError as exc:
         raise HTTPException(
-            status_code=HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
-            detail=f"Request body must be at most {_MAX_BODY_BYTES} bytes.",
+            status_code=HTTPStatus.BAD_REQUEST,
+            detail="Request body must be valid JSON object.",
+        ) from exc
+    if not isinstance(payload, Mapping):
+        raise HTTPException(
+            status_code=HTTPStatus.BAD_REQUEST,
+            detail="Request body must be a JSON object.",
         )
+    return payload

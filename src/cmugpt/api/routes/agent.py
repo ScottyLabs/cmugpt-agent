@@ -1,8 +1,10 @@
 """Chat endpoints: the complete reply, the streamed reply, and chat titles."""
 
+import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator, Mapping
+from contextlib import aclosing
 from http import HTTPStatus
 from typing import Any
 
@@ -10,33 +12,24 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import ValidationError
 
-from cmugpt.graph import run_agent, stream_agent_response
 from cmugpt.memory import is_valid_user_id
-from cmugpt.moderation import (
-    ALLOW,
-    blocked_input_response,
-    moderate_text,
-    redacted_output_response,
-)
 from cmugpt.schema import UserInput
 from cmugpt.settings import get_settings
 from cmugpt.title import generate_chat_title
 from cmugpt.token_limits import DailyTokenLimitError, ensure_within_daily_limit
+from cmugpt.turn import run_turn, stream_turn
 
-from ..deps import reject_oversized_body, require_shared_secret
+from ..deps import read_json_object, require_shared_secret
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/agent", dependencies=[Depends(require_shared_secret)])
 
 # Limits on request input.
-# Query and history text is sent to the model.
-# user_id is used as a storage namespace.
+# The query is sent to the model, and user_id is used as a storage namespace.
+# planning.py limits how much of the message history is sent.
 _MAX_QUERY_CHARS = 8_000
 _MAX_USER_ID_CHARS = 128
-_MAX_HISTORY_MESSAGES = 40
-_MAX_HISTORY_ITEMS = 200
-_MAX_HISTORY_MESSAGE_CHARS = 8_000
 
 
 def _normalize_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -63,8 +56,7 @@ def _normalize_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
     if user_id is not None and not isinstance(user_id, str):
         raise ValueError("'user_id' must be a string if provided.")
     # user_id is the memory namespace key.
-    # The store matches it as a SQL LIKE pattern.
-    # is_valid_user_id accepts only characters that are safe in that pattern.
+    # is_valid_user_id rejects the namespace separator and the SQL LIKE wildcards.
     if user_id is not None and not is_valid_user_id(user_id):
         raise ValueError(
             "'user_id' must match [A-Za-z0-9@:+=~-] and be at most "
@@ -102,15 +94,9 @@ def _parse_disabled_tools_value(raw: Any) -> list[str]:
 
 
 def _parse_request(
-    payload: Any,
+    payload: Mapping[str, Any],
 ) -> tuple[UserInput, str | None, list[dict[str, str]] | None, list[str]]:
     """Validate the body and return (user_input, model, history, disabled_tools)."""
-    if not isinstance(payload, Mapping):
-        raise HTTPException(
-            status_code=HTTPStatus.BAD_REQUEST,
-            detail="Request body must be a JSON object.",
-        )
-
     # Read optional fields from wrapped and unwrapped request payloads.
     wrapper: Any = payload.get("data", payload)
     if not isinstance(wrapper, Mapping):
@@ -145,11 +131,6 @@ def _parse_request(
             status_code=HTTPStatus.BAD_REQUEST,
             detail="'message_history' must be a list if provided.",
         )
-    if isinstance(message_history, list) and len(message_history) > _MAX_HISTORY_ITEMS:
-        raise HTTPException(
-            status_code=HTTPStatus.BAD_REQUEST,
-            detail=f"'message_history' must have at most {_MAX_HISTORY_ITEMS} items.",
-        )
     if isinstance(message_history, list):
         # Accept `system` messages because the Surface stores them in its history.
         # They are dropped by sanitize_history before the model call.
@@ -168,15 +149,6 @@ def _parse_request(
                     "'content' field."
                 ),
             )
-        # Trim older history entries and cap the length of each message.
-        # Oversized history is truncated rather than rejected.
-        message_history = [
-            {
-                "role": str(item["role"]),
-                "content": str(item["content"])[:_MAX_HISTORY_MESSAGE_CHARS],
-            }
-            for item in message_history[-_MAX_HISTORY_MESSAGES:]
-        ]
 
     return (
         user_input,
@@ -186,14 +158,14 @@ def _parse_request(
     )
 
 
-def _enforce_daily_token_limit(user_input: UserInput) -> None:
+async def _enforce_daily_limit(user_id: str | None) -> None:
     """Raise HTTP 429 if the user has exhausted the daily token budget.
 
-    Call this before starting a streaming response. The HTTP status cannot
-    change once the response headers have been sent.
+    Call this before any model call or streaming response. The HTTP status
+    cannot change once the response headers have been sent.
     """
     try:
-        ensure_within_daily_limit(user_input.user_id)
+        await asyncio.to_thread(ensure_within_daily_limit, user_id)
     except DailyTokenLimitError as exc:
         raise HTTPException(
             status_code=HTTPStatus.TOO_MANY_REQUESTS,
@@ -204,36 +176,14 @@ def _enforce_daily_token_limit(user_input: UserInput) -> None:
 @router.post("/respond")
 async def agent_respond(request: Request) -> JSONResponse:
     """Return the complete answer as a JSON object."""
-    reject_oversized_body(request)
+    user_input, model, message_history, disabled_tools = _parse_request(
+        await read_json_object(request)
+    )
+    await _enforce_daily_limit(user_input.user_id)
     try:
-        payload = await request.json()
-    except Exception as exc:
-        raise HTTPException(
-            status_code=HTTPStatus.BAD_REQUEST,
-            detail="Request body must be valid JSON object.",
-        ) from exc
-
-    # Validate the request and check the token budget.
-    user_input, model, message_history, disabled_tools = _parse_request(payload)
-    _enforce_daily_token_limit(user_input)
-
-    # Screen the user's message before running the agent.
-    verdict = await moderate_text(user_input.query)
-    if verdict.action != ALLOW:
-        logger.warning(
-            "moderation: blocked input (%s: %s)",
-            verdict.action,
-            ", ".join(verdict.categories),
-        )
-        return JSONResponse(
-            content=blocked_input_response(verdict.action).model_dump(),
-            status_code=HTTPStatus.OK,
-        )
-
-    try:
-        agent_response = await run_agent(
+        response = await run_turn(
             user_input=user_input,
-            model=model or "openai/gpt-5.6-luna",
+            model=model,
             message_history=message_history,
             disabled_tools=disabled_tools,
         )
@@ -244,21 +194,7 @@ async def agent_respond(request: Request) -> JSONResponse:
             status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
             detail="Agent execution failed.",
         ) from exc
-
-    # Screen the finished answer before returning it.
-    out_verdict = await moderate_text(agent_response.response_text)
-    if out_verdict.action != ALLOW:
-        logger.warning(
-            "moderation: redacted reply (%s: %s)",
-            out_verdict.action,
-            ", ".join(out_verdict.categories),
-        )
-        agent_response = redacted_output_response(out_verdict.action)
-
-    return JSONResponse(
-        content=agent_response.model_dump(),
-        status_code=HTTPStatus.OK,
-    )
+    return JSONResponse(content=response.model_dump(), status_code=HTTPStatus.OK)
 
 
 @router.post("/title")
@@ -268,28 +204,16 @@ async def agent_title(request: Request) -> JSONResponse:
     Returns ``{"title": null}`` if generation fails, so the caller can keep its
     placeholder title.
     """
-    try:
-        payload = await request.json()
-    except Exception as exc:
-        raise HTTPException(
-            status_code=HTTPStatus.BAD_REQUEST,
-            detail="Request body must be valid JSON object.",
-        ) from exc
-
-    query = payload.get("query") if isinstance(payload, Mapping) else None
-    if not isinstance(query, str) or not query.strip():
-        raise HTTPException(
-            status_code=HTTPStatus.BAD_REQUEST,
-            detail="Field 'query' must be a non-empty string.",
-        )
-
-    title = await generate_chat_title(query)
+    # The fields are validated like those of a chat request.
+    user_input, *_ = _parse_request(await read_json_object(request))
+    await _enforce_daily_limit(user_input.user_id)
+    title = await generate_chat_title(user_input.query)
     return JSONResponse(content={"title": title}, status_code=HTTPStatus.OK)
 
 
-def _sse(event: str, data: dict[str, Any]) -> str:
+def _sse(event: str, data: dict[str, Any]) -> bytes:
     """Format one Server-Sent Event."""
-    return f"event: {event}\ndata: {json.dumps(data)}\n\n"
+    return f"event: {event}\ndata: {json.dumps(data)}\n\n".encode()
 
 
 @router.post("/respond/stream")
@@ -304,68 +228,31 @@ async def agent_respond_stream(request: Request) -> StreamingResponse:
         event: done   data: <full AgentResponse JSON>
         event: error  data: {"error": "...", "detail": "..."}
     """
-    reject_oversized_body(request)
-    try:
-        payload = await request.json()
-    except Exception as exc:
-        raise HTTPException(
-            status_code=HTTPStatus.BAD_REQUEST,
-            detail="Request body must be valid JSON object.",
-        ) from exc
-
     # Validate the request and check the token budget before streaming begins.
-    user_input, model, message_history, disabled_tools = _parse_request(payload)
-    _enforce_daily_token_limit(user_input)
+    # The HTTP status cannot change once the response headers have been sent.
+    user_input, model, message_history, disabled_tools = _parse_request(
+        await read_json_object(request)
+    )
+    await _enforce_daily_limit(user_input.user_id)
 
     async def event_stream() -> AsyncIterator[bytes]:
         try:
-            # Screen the user's message before running the agent.
-            verdict = await moderate_text(user_input.query)
-            if verdict.action != ALLOW:
-                logger.warning(
-                    "moderation: blocked input (%s: %s)",
-                    verdict.action,
-                    ", ".join(verdict.categories),
+            # Close the turn when the client disconnects, which stops the model.
+            async with aclosing(
+                stream_turn(
+                    user_input=user_input,
+                    model=model,
+                    message_history=message_history,
+                    disabled_tools=disabled_tools,
                 )
-                blocked = blocked_input_response(verdict.action)
-                yield _sse("delta", {"text": blocked.response_text}).encode("utf-8")
-                yield _sse("done", blocked.model_dump()).encode("utf-8")
-                return
-
-            # Forward agent events as they arrive, holding back the `done` event.
-            # The Surface stores the `done` payload, so it is moderated first.
-            final_payload: dict[str, Any] | None = None
-            async for event_name, data in stream_agent_response(
-                user_input=user_input,
-                model=model or "openai/gpt-5.6-luna",
-                message_history=message_history,
-                disabled_tools=disabled_tools,
-            ):
-                if event_name == "done":
-                    final_payload = data
-                    continue
-                yield _sse(event_name, data).encode("utf-8")
-
-            # Moderate the complete answer before emitting the `done` event.
-            if final_payload is not None:
-                out_verdict = await moderate_text(
-                    str(final_payload.get("response_text", ""))
-                )
-                if out_verdict.action != ALLOW:
-                    logger.warning(
-                        "moderation: redacted reply (%s: %s)",
-                        out_verdict.action,
-                        ", ".join(out_verdict.categories),
-                    )
-                    final_payload = redacted_output_response(
-                        out_verdict.action
-                    ).model_dump()
-                yield _sse("done", final_payload).encode("utf-8")
+            ) as events:
+                async for name, data in events:
+                    yield _sse(name, data)
         except Exception:
             # Log the error and send the client a generic message.
             logger.exception("agent stream failed")
             err = "Agent execution failed."
-            yield _sse("error", {"error": err, "detail": err}).encode("utf-8")
+            yield _sse("error", {"error": err, "detail": err})
 
     return StreamingResponse(
         event_stream(),

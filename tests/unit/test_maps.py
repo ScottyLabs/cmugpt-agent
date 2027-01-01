@@ -1,19 +1,19 @@
-"""Unit tests for map selection and map intent in cmugpt.maps.inference.
+"""Unit tests for map selection in cmugpt.maps.inference.
 
-The tests need no model, MCP server, or network. The map tests check that a
-response gets a map only from a valid maps_show_map call. The intent tests
-check which queries the graph buffers, and that a building mentioned in passing
-does not count as map intent.
+The tests need no model, MCP server, or network. They check that a response gets
+a map only from a valid maps_show_map call.
 """
 
 from typing import Any
 
-from cmugpt.maps.inference import _requested_cmu_maps, query_has_map_intent
+import pytest
+
+from cmugpt.maps.inference import requested_map
 
 
 def _summary(tool_invocations: list[dict[str, Any]]) -> str:
     """Summarize the requested map as `none`, `@CODE`, or `SRC->DEST`."""
-    maps = _requested_cmu_maps(tool_invocations)
+    maps = requested_map(tool_invocations)
     if not maps.url:
         return "none"
     if maps.mode == "directions":
@@ -110,62 +110,13 @@ def test_show_map_tool_schema_matches_catalog() -> None:
         raise AssertionError(f"unexpected tool result {result!r}")
 
 
-# Queries that ask for a route between two buildings.
-DIRECTIONS_QUERIES = [
-    "How do I get from Mudge House to Stever House?",
-    "how do i get from mudge to stever",
-    "directions from gates to the uc",
-    "How do I get to Tepper from Morewood Gardens?",
-    "route between Porter Hall and Hamburg Hall",
-    "walk from GHC to WEH",
-    # The origin is the speaker's position rather than a "from" phrase.
-    "I'm at Gates, how do I get to Baker?",
-    # A distance question names both endpoints of a route.
-    "how far is Gates from Donner?",
-]
-
-# Queries that ask where one building is.
-LOCATION_QUERIES = [
-    "Where is Gates?",
-    "where's baker hall",
-    # "wheres" without an apostrophe.
-    "wheres hunt library",
-    "Take me to Scaife Hall",
-    "can you show me where Posner Hall is",
-    "Where is Warner Hall? I need to pay my bill",
-    # Both words also appear in MMA's name, so only a curated alias resolves this.
-    "Where is Margaret Morrison?",
-    "maggie mo",
-    # A named interior counts as its building.
-    "Where is Sorrells Library?",
-    # A room number after a building code still names the building.
-    "Where is GHC 4301?",
-    # A message that is only a location needs no location phrase.
-    "newell simon hall",
-    "Wean 5310",
-]
-
-# Queries without map intent.
-# They lack location intent, name an off-campus place, or mention a building in passing.
-ABSTAIN_QUERIES = [
-    "Is La Prima open?",
-    "What time does the UC gym close?",
-    "how do i get to giant eagle from campus",
-    "show me my grades",
-    "how far along is course registration?",
-    "what classes are in Gates this semester",
-    "thanks!",
-]
+def test_the_last_requested_map_is_shown() -> None:
+    shown = requested_map([_show_map_call("MM"), _show_map_call("GHC")])
+    assert shown.target == "GHC"
 
 
-def test_map_intent_for_directions_and_locations() -> None:
-    # query_has_map_intent decides whether the graph buffers an answer.
-    for query in DIRECTIONS_QUERIES + LOCATION_QUERIES:
-        if not query_has_map_intent(query):
-            raise AssertionError(f"{query!r}: expected map intent")
-
-
-def test_no_map_intent() -> None:
-    for query in ABSTAIN_QUERIES:
-        if query_has_map_intent(query):
-            raise AssertionError(f"{query!r}: expected no map intent")
+def test_map_link_uses_the_configured_address(monkeypatch: pytest.MonkeyPatch) -> None:
+    call = _show_map_call("GHC", "CUC")
+    assert requested_map([call]).url == "https://cmumaps.com/GHC?src=CUC&dst=GHC"
+    monkeypatch.setenv("CMU_MAPS_URL", "https://maps.example/")
+    assert requested_map([call]).url == "https://maps.example/GHC?src=CUC&dst=GHC"

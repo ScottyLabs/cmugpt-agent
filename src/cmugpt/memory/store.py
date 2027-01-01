@@ -28,20 +28,25 @@ FACTS = "facts"
 EPISODES = "episodes"
 
 # user_id is the namespace key that isolates each user's memory.
-# LangGraph matches namespaces using unescaped SQL LIKE patterns.
-# The allowed characters exclude the wildcards "%" and "_" and the separator ".".
-_USER_ID_RE = re.compile(r"^[A-Za-z0-9@:+=~-]{1,128}$")
+# The PostgreSQL store joins namespace parts with "." and matches prefixes with LIKE.
+# Excluding "." keeps one user's prefix search from matching another user's namespace.
+# LangGraph escapes the LIKE wildcards "%" and "_", and the allowlist excludes them too.
+# is_valid_user_id uses fullmatch because "$" also matches before a trailing newline.
+_USER_ID_RE = re.compile(r"[A-Za-z0-9@:+=~-]{1,128}")
 
 
 def is_valid_user_id(user_id: str | None) -> bool:
     """Return whether ``user_id`` is safe to use as a memory namespace key."""
-    return bool(user_id) and bool(_USER_ID_RE.match(user_id))
+    return bool(user_id) and bool(_USER_ID_RE.fullmatch(user_id))
 
 
 # PostgreSQL connection pool size.
 # Without a pool, LangGraph runs every memory operation on a single connection.
 _PG_POOL_MIN = 1
 _PG_POOL_MAX = 10
+# Maximum time to wait for a connection from the pool, in seconds.
+# The default of 30 seconds would stall every answer while the database is down.
+_PG_POOL_TIMEOUT_SECONDS = 3.0
 # Advisory lock key that serializes store setup across worker processes.
 _PG_SETUP_LOCK_ID = 4848217165257290356
 
@@ -53,6 +58,8 @@ _PG_SCHEMA = "agent_memory"
 _EMBED_DIMS = 3072
 _EMBED_MODEL = "text-embedding-3-large"
 _PG_VECTOR_TYPE = "halfvec"
+# Maximum time for one embedding request, in seconds.
+_EMBED_TIMEOUT_SECONDS = 5.0
 
 
 def _embeddings() -> OpenAIEmbeddings | None:
@@ -68,6 +75,8 @@ def _embeddings() -> OpenAIEmbeddings | None:
         model=_EMBED_MODEL,
         dimensions=_EMBED_DIMS,
         base_url=settings.openai_base_url or None,
+        timeout=_EMBED_TIMEOUT_SECONDS,
+        max_retries=1,
     )
 
 
@@ -128,7 +137,12 @@ async def setup_store() -> BaseStore:
                 # IndexConfig does not declare them, hence the cast.
                 index=cast(Any, index),
                 pool_config=cast(
-                    Any, {"min_size": _PG_POOL_MIN, "max_size": _PG_POOL_MAX}
+                    Any,
+                    {
+                        "min_size": _PG_POOL_MIN,
+                        "max_size": _PG_POOL_MAX,
+                        "timeout": _PG_POOL_TIMEOUT_SECONDS,
+                    },
                 ),
             )
             pg_store = await _pg_cm.__aenter__()

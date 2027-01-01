@@ -11,7 +11,9 @@ import zlib
 from collections.abc import Sequence
 from math import sqrt
 from typing import Any, cast
+from unittest.mock import patch
 
+from langchain_core.messages import AIMessage
 from langgraph.store.base import IndexConfig, SearchItem
 from langgraph.store.memory import InMemoryStore
 
@@ -387,7 +389,7 @@ async def test_user_id_wildcard_cannot_cross_read() -> None:
     await memory.add_fact(store, "bob", "Bob lives in Morewood")
 
     # "%" and "_" are SQL LIKE wildcards.
-    # The allowlist rejects them before they reach the store's unescaped LIKE match.
+    # LangGraph escapes them, and the allowlist also rejects them.
     assert_true(not memory.is_valid_user_id("%"), "'%' rejected")
     assert_true(not memory.is_valid_user_id("_"), "'_' rejected")
     assert_true(not memory.is_valid_user_id("a.b"), "namespace separator rejected")
@@ -474,15 +476,11 @@ async def test_management_search_and_typed_delete() -> None:
     assert_true(legacy is not None, "individual fact deletion leaves cleanup scoped")
 
 
-class _FakeExtractorReply:
-    content = '["Asked about the Gates Center location"]'
-
-
 class _FakeExtractorModel:
     """Stub extraction model that returns one fixed fact."""
 
-    async def ainvoke(self, _messages: Any) -> _FakeExtractorReply:
-        return _FakeExtractorReply()
+    async def ainvoke(self, _messages: Any) -> AIMessage:
+        return AIMessage(content='["Asked about the Gates Center location"]')
 
 
 async def test_learn_never_persists_raw_turns() -> None:
@@ -652,16 +650,93 @@ def test_prompt_memory_section() -> None:
     )
 
 
-def test_parse_facts_is_tolerant() -> None:
-    assert_equal(
-        memory.extraction._parse_facts('["a", "b"]'), ["a", "b"], "plain array"
+def test_parse_edits_is_tolerant() -> None:
+    parse = memory.extraction._parse_edits
+    edits = parse(
+        'Sure: {"add": ["a", 3, " "], "replace": [{"id": 2, "fact": "b"}]} ok'
     )
-    assert_equal(
-        memory.extraction._parse_facts('Here you go:\n["x"]\nthanks'),
-        ["x"],
-        "array embedded in prose",
+    assert_equal(edits.add, ["a"], "only non-empty strings are added")
+    assert_equal(edits.replace, {2: "b"}, "replacement by number")
+    assert_equal(parse('Here you go:\n["x"]\nthanks').add, ["x"], "plain array")
+    for raw in ("not json", "{}", "[]", '{"add": null, "replace": [1, {"id": "2"}]}'):
+        edits = parse(raw)
+        assert_equal((edits.add, edits.replace), ([], {}), f"no edits from {raw!r}")
+
+
+class _EditingExtractor:
+    """Stub extraction model that returns one prepared reply."""
+
+    def __init__(self, reply: str) -> None:
+        self.reply = reply
+        self.prompts: list[str] = []
+
+    async def ainvoke(self, messages: Any) -> AIMessage:
+        self.prompts.append(str(messages[-1].content))
+        return AIMessage(content=self.reply)
+
+
+async def _learn_with(store: InMemoryStore, user: str, reply: str) -> _EditingExtractor:
+    """Run learn with the prepared extraction reply."""
+    extractor = _EditingExtractor(reply)
+    memory.extraction._learn_history.pop(user, None)
+    with patch.object(memory.extraction, "_extractor_model", lambda: extractor):
+        await memory.learn(store, user, "I moved to Donner", "Enjoy Donner!")
+    return extractor
+
+
+async def test_learning_replaces_an_outdated_fact() -> None:
+    store = _indexed_store()
+    await memory.add_fact(store, "mover", "Lives in Mudge", source="tool")
+    extractor = await _learn_with(
+        store, "mover", '{"add": [], "replace": [{"id": 1, "fact": "Lives in Donner"}]}'
     )
-    assert_equal(
-        memory.extraction._parse_facts("not json at all"), [], "non-json -> empty"
+    assert_true(
+        "1. Lives in Mudge" in extractor.prompts[0], "stored facts are numbered"
     )
-    assert_equal(memory.extraction._parse_facts("[]"), [], "empty array -> empty")
+    facts = await memory.list_facts(store, "mover")
+    assert_equal([fact["text"] for fact in facts], ["Lives in Donner"], "one fact left")
+    assert_equal(facts[0]["source"], "tool", "an explicit fact stays explicit")
+
+
+async def test_learning_ignores_an_unknown_fact_number() -> None:
+    store = _indexed_store()
+    await memory.add_fact(store, "mover", "Lives in Mudge")
+    await _learn_with(
+        store, "mover", '{"replace": [{"id": 7, "fact": "Lives in Donner"}]}'
+    )
+    facts = await memory.list_facts(store, "mover")
+    assert_equal([fact["text"] for fact in facts], ["Lives in Mudge"], "unchanged")
+
+
+async def test_remember_can_replace_an_outdated_fact() -> None:
+    store = _indexed_store()
+    await memory.add_fact(store, "mover", "Lives in Mudge")
+    remember = memory.build_memory_tools(store, "mover")[0]
+    await remember.ainvoke({"fact": "Lives in Donner", "replaces": "lives in mudge"})
+    await remember.ainvoke({"fact": "Owns a bike", "replaces": "No such fact"})
+    facts = await memory.list_facts(store, "mover")
+    assert_equal(
+        sorted(fact["text"] for fact in facts),
+        ["Lives in Donner", "Owns a bike"],
+        "the old fact is replaced, and an unknown one is ignored",
+    )
+
+
+async def test_recall_includes_facts_that_share_no_words_with_the_query() -> None:
+    store = _indexed_store()
+    await memory.add_fact(store, "veg", "Is vegetarian")
+    block = await memory.recall(store, "veg", "any good spots near Gates?")
+    assert_true("Is vegetarian" in block, "a short list of facts is recalled in full")
+
+
+async def test_recall_ranks_facts_when_there_are_many() -> None:
+    store = _indexed_store()
+    for number in range(memory.facts._RECALL_ALL_FACTS + 5):
+        # Write directly, because add_fact merges facts that the fake embedding considers similar.
+        await store.aput(("many", "facts"), str(number), {"text": f"Likes {number}"})
+    await memory.add_fact(store, "many", "Allergic to peanuts")
+    block = await memory.recall(store, "many", "peanuts allergic")
+    assert_true("Allergic to peanuts" in block, "the most similar fact is included")
+    assert_equal(
+        block.count("\n- "), memory.facts._RECALL_TOP_FACTS, "only the top facts"
+    )
