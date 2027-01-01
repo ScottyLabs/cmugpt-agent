@@ -262,7 +262,7 @@ async def test_turn_context_has_the_date_and_memory() -> None:
     context = await planning.build_turn_context(store, "veg", "food", now=late_evening)
     assert "Thursday, December 31, 2026, 11:30 PM" in context.text
     assert "Is vegetarian" in context.text
-    # Answers are checked against this part, which must not have personal facts.
+    # This data is used to verify answers and must not include the user's memory.
     assert "Is vegetarian" not in context.data
 
 

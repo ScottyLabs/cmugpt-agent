@@ -18,7 +18,7 @@ from cmugpt.usage_limits import DailyLimitError
 
 @pytest.fixture
 async def user() -> AsyncIterator[str]:
-    """Return a user without recorded usage, with the store open."""
+    """Open the store and return a user ID without recorded usage."""
     await memory.setup_store()
     yield f"budget-{uuid.uuid4().hex}"
     await memory.close_store()

@@ -50,7 +50,7 @@ class StubAgent:
 
 @pytest.fixture
 def learned(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """Record the answers that are passed on to memory."""
+    """Record answers passed to memory extraction."""
     answers: list[str] = []
 
     async def record(_user_id: str, _query: str, answer: str) -> None:
@@ -63,7 +63,7 @@ def learned(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 def use(
     monkeypatch: pytest.MonkeyPatch, agent: StubAgent, **verdicts: tuple[float, str]
 ) -> None:
-    """Install the agent and a check that returns (delay, action) per subject."""
+    """Stub the agent and moderation, with a (delay, action) pair per subject."""
 
     async def moderate(text: str) -> Verdict:
         delay, action = verdicts.get(
@@ -156,7 +156,7 @@ async def test_client_disconnect_stops_the_model(
     serve: Callable[[Any, int], AbstractAsyncContextManager[None]],
     port: int,
 ) -> None:
-    """Check the whole path from the socket to the model request."""
+    """Test cancellation from the client socket through to the model request."""
     stopped = asyncio.Event()
 
     class EndlessModel:

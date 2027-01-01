@@ -1,8 +1,7 @@
 """Prepare the tools, memory, and history for each request.
 
-Every turn binds the same tools, apart from the groups the user has disabled.
-The model decides which ones it needs, so a question does not have to contain
-particular words to reach the campus data.
+Bind available campus tools on every turn, excluding disabled groups. The model
+selects tools directly instead of relying on keyword matching.
 """
 
 from __future__ import annotations
@@ -37,8 +36,8 @@ _HISTORY_MAX_MESSAGE_CHARS = 8_000
 # About 15,000 tokens. Older messages are dropped first.
 _HISTORY_MAX_TOTAL_CHARS = 60_000
 
-# Maximum time to open the memory store or recall facts, in seconds.
-# The answer continues without memory after this time.
+# Time limit for opening the memory store and for recalling facts, in seconds.
+# Continue without recalled memory if either times out.
 _MEMORY_TIMEOUT_SECONDS = 3.0
 
 _CAMPUS_TIME_ZONE = ZoneInfo("America/New_York")
@@ -46,14 +45,14 @@ _CAMPUS_TIME_ZONE = ZoneInfo("America/New_York")
 
 @dataclass(frozen=True)
 class TurnPlan:
-    """The resources one request uses."""
+    """Resources available for a chat request."""
 
     tools: list[BaseTool]
     # Memory store, or None if the request has no user or memory is unavailable.
     store: BaseStore | None
     # Whether the MCP tools are available. False during an MCP outage.
     campus_data_available: bool
-    # Whether to look for CMU pages that match the user's message.
+    # Whether to retrieve CMU pages that match the user's message.
     search_pages: bool = False
 
 
@@ -132,17 +131,17 @@ async def _no_passages() -> tuple[str, list[str]]:
 
 @dataclass(frozen=True)
 class TurnContext:
-    """The message with the information that changes between turns."""
+    """Request-specific context."""
 
     text: str
-    # The part of the text that answers are checked against: the date and the CMU pages, without the user's memory.
+    # Evidence for answer verification: the date and CMU pages, without user memory.
     data: str
-    # Links in the CMU pages.
+    # URLs of the retrieved pages and the links in their text.
     page_urls: list[str]
 
 
 async def _recall(store: BaseStore | None, user_id: str | None, query: str) -> str:
-    """Return the user's memory, or an empty string if it is not available."""
+    """Return recalled facts as a prompt block, or an empty string if unavailable."""
     if store is None or not user_id:
         return ""
     try:
@@ -161,10 +160,10 @@ async def build_turn_context(
     search_pages: bool = False,
     now: datetime | None = None,
 ) -> TurnContext:
-    """Collect the date, the user's memory, and the CMU pages that match the query.
+    """Collect the date, recalled facts, and matching CMU pages for a request.
 
-    They are kept out of the system prompt so that the prompt stays identical
-    between requests and the model provider can reuse its cache.
+    Keep them out of the system prompt so that it stays the same between requests
+    and remains eligible for prompt caching.
     """
     memory, (pages, page_urls) = await asyncio.gather(
         _recall(store, user_id, query),

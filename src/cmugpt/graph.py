@@ -1,6 +1,6 @@
 """LangGraph control flow for the Bark Agent.
 
-A single compiled `StateGraph` serves complete and streamed answers. The model
+The same `StateGraph` serves complete and streamed answers. The model
 writes plain Markdown and requests a campus map by calling the local
 maps_show_map tool. Deterministic nodes validate that request and set cmu_maps,
 services_used, and thought in the graph state.
@@ -14,9 +14,10 @@ through the injected `writer`, and `stream_agent_response` forwards them as
 ``(event_name, data)`` tuples that match the SSE contract (``status``, ``map``,
 ``memory``, ``delta``, ``done``).
 
-Text that has been streamed is never changed afterwards, except that an answer
-which leaks the system prompt is replaced with a refusal. The stored answer
-therefore matches what the user saw.
+The final response normally repeats the streamed text, so the stored answer
+matches what the user saw. The exceptions are answers that leak the system prompt
+or a secret, which are replaced or redacted here, and answers that fail
+moderation, which turn.py replaces.
 """
 
 from __future__ import annotations
@@ -88,18 +89,18 @@ class AgentState(TypedDict):
     messages: Annotated[list[AnyMessage], add_messages]
     query: str
     model: str
-    # Owner of the memory namespace and the daily usage limit for this run.
+    # User ID for memory and usage accounting.
     user_id: str | None
-    # Date, memory, and CMU pages, and the position in `messages` where they belong.
+    # Request-specific context (date, memory, and CMU pages) and its message position.
     turn_context: str
     context_index: int
-    # The part of the context that answers are checked against, and its links.
+    # The part of the context used to verify sampled answers, and its links.
     context_data: str
     page_urls: list[str]
     # Data tool calls, including the tools that display a map.
     tool_invocations: Annotated[list[dict[str, Any]], operator.add]
     tool_rounds: Annotated[int, operator.add]
-    # Text streamed in passes that ended with a tool call.
+    # Text emitted during model passes that ended in tool calls.
     preamble: Annotated[str, operator.add]
     response_text: str
     leak_detected: Annotated[bool, operator.or_]
@@ -134,7 +135,7 @@ def _message_text(message: AnyMessage | AIMessageChunk | None) -> str:
     return "".join(parts)
 
 
-# Most recent cost per token, used to estimate the cost of stopped answers.
+# Most recent cost per token, used to estimate the cost of cancelled passes.
 # It starts at the rate of a typical request to the default model.
 _cost_per_token = {"latest": 3e-8}
 
@@ -142,11 +143,11 @@ _cost_per_token = {"latest": 3e-8}
 def _record_pass_usage(
     state: AgentState, messages: list[AnyMessage], gathered: AIMessageChunk | None
 ) -> None:
-    """Record the cost of one model pass against the user's daily limit and log it.
+    """Log the usage of one model pass and record its cost for the user.
 
-    The provider reports no usage when the user stops an answer. Estimate the
-    cost from one token per four characters in that case. The database write
-    runs in the background so that it does not delay the answer.
+    The provider reports no usage for a cancelled pass. In that case, estimate
+    the cost at one token per four characters. The database write runs in the
+    background so it does not delay the answer.
     """
     total = reported_tokens(gathered) if gathered is not None else 0
     cost = reported_cost(gathered) if gathered is not None else 0.0
@@ -171,7 +172,7 @@ def _record_pass_usage(
 
 
 def _is_transient(exc: Exception) -> bool:
-    """Return whether a failed model request may succeed when sent again."""
+    """Check whether the failure is retryable."""
     if isinstance(exc, openai.APIStatusError):
         return exc.status_code >= 500
     return isinstance(exc, openai.APIError | httpx.TransportError | TimeoutError)
@@ -205,7 +206,7 @@ class _AnswerStream:
 def _build_agent_node(model: ChatOpenAI, tools: list[BaseTool]) -> _Node:
     """Build the node that calls the model and streams its reply."""
     bound = model.bind_tools(tools) if tools else model
-    # Keep the tools in the final request so that the cached prompt prefix matches.
+    # Keep the tools bound on the final pass so the prompt prefix stays cacheable.
     bound_final = model.bind_tools(tools, tool_choice="none") if tools else model
 
     async def agent_node(state: AgentState, writer: StreamWriter) -> dict[str, Any]:
@@ -213,7 +214,7 @@ def _build_agent_node(model: ChatOpenAI, tools: list[BaseTool]) -> _Node:
         runnable = bound if can_call_tools else bound_final
 
         # Place the context directly before the user's message.
-        # The earlier messages then stay identical between turns and remain cached.
+        # Earlier messages then stay the same between turns and remain cacheable.
         index = state["context_index"]
         messages = [
             *state["messages"][:index],
@@ -242,7 +243,7 @@ def _build_agent_node(model: ChatOpenAI, tools: list[BaseTool]) -> _Node:
                 logger.warning("model request failed, retrying", exc_info=True)
                 retried = True
             except asyncio.CancelledError:
-                # The user stopped the answer, which has still used tokens.
+                # Account for tokens used before cancellation.
                 _record_pass_usage(state, messages, gathered)
                 raise
 
@@ -298,10 +299,10 @@ def _build_tools_node(tools: list[BaseTool], cleared: asyncio.Event | None) -> _
 
 
 def _check_sampled_answer(state: AgentState, response: AgentResponse) -> None:
-    """Start the background check if this answer is in the sample.
+    """Verify the answer in the background if it is sampled.
 
     Answers without campus data are skipped, because there is nothing to compare
-    them with. The user's memory is not part of the data that is sent.
+    them with. The user's memory is not included in the evidence.
     """
     if not response.services_used or not is_sampled():
         return
@@ -323,11 +324,11 @@ def _check_sampled_answer(state: AgentState, response: AgentResponse) -> None:
 
 
 async def _postprocess_node(state: AgentState, writer: StreamWriter) -> dict[str, Any]:
-    """Check the final answer and emit the closing events."""
+    """Guard the final answer and emit the `map` and `done` events."""
     invocations = state["tool_invocations"]
     # maps_show_map returns no data, so it does not count as a lookup.
     lookups = [call for call in invocations if call["name"] != SHOW_MAP_TOOL_NAME]
-    # The pages in the context count as a lookup if the answer has one of their links.
+    # Count prefetched pages as a lookup when the answer cites one of their URLs.
     if any(url.rstrip("/") in state["response_text"] for url in state["page_urls"]):
         search = {"name": SEARCH_PAGES_TOOL_NAME, "arguments": {}, "ok": True}
         lookups.append(search)
@@ -417,11 +418,12 @@ def build_graph(
 
 
 def _cached_system_message(prompt: str) -> SystemMessage:
-    """Return the system message with a marker for the provider's prompt cache.
+    """Build the system message with a prompt cache marker.
 
-    The tools and the system prompt are the same for most requests and make up
-    most of the input. Without the marker, OpenAI and Anthropic models reuse them
-    only within one answer. OpenRouter translates the marker for each provider.
+    The tool definitions and the system prompt are the same for most requests and
+    make up most of the input. The marker makes this prefix eligible for caching
+    across requests. Without it, OpenAI and Anthropic models reuse the prefix only
+    within one answer. OpenRouter translates the marker for each provider.
     """
     marker = {"prompt_cache_breakpoint": {"mode": "explicit"}}
     return SystemMessage(content=[{"type": "text", "text": prompt, **marker}])

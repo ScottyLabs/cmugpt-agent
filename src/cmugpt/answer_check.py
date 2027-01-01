@@ -1,9 +1,10 @@
-"""Check a sample of answers against the data they were based on.
+"""Sample campus-data answers and verify their claims against retrieved evidence.
 
-A small model compares an answer with the tool results and CMU pages that the
-agent used, and lists the facts that neither of them states. The check runs in
-the background after the answer, so it adds no delay. Only the kinds of
-unsupported facts are logged, because answers can contain personal information.
+A small model compares a sampled answer with the tool results and CMU pages that
+the agent received, and lists the claims they do not support. Verification runs
+in the background and does not affect the answer. The log records the number of
+unsupported claims of each type, the model, and the tools. It omits the text of
+the question, answer, and claims, which can contain personal information.
 """
 
 import json
@@ -19,20 +20,21 @@ from .settings import get_settings
 
 logger = logging.getLogger(__name__)
 
-# Maximum length of the data sent to the checking model.
+# Maximum number of characters of evidence sent to the model.
 _MAX_EVIDENCE_CHARS = 40_000
 
 _KINDS = ("hours", "date", "price", "place", "contact", "person", "item", "other")
 
 _SYSTEM_PROMPT = (
-    "You check whether an answer about Carnegie Mellon University is supported "
-    "by the data it was based on. You receive the question, the data, and the "
-    "answer. Find each campus fact in the answer that the data does not state or "
-    "that contradicts the data: opening hours, dates, prices, places, contact "
-    "details, people, or items of a list.\n"
+    "Verify the supplied answer about Carnegie Mellon University against the "
+    "provided campus evidence. You receive the question, the evidence in "
+    "`<data>`, and the answer. Find each campus fact in the answer that the "
+    "evidence does not state or that contradicts the evidence: opening hours, "
+    "dates, prices, places, contact details, people, or items of a list.\n"
     "Do not report:\n"
-    "- facts that the data states in other words, or that follow from it, such "
-    "as 'closed now' when the data gives the hours and the current time\n"
+    "- facts that the evidence states in other words, or that follow from it, "
+    "such as 'closed now' when the evidence gives the hours and the current "
+    "time\n"
     "- advice, courtesy, offers of help, or statements about the user\n"
     "- statements that something was not found or is not listed\n"
     "- well-known names, such as what an abbreviation stands for\n"
@@ -46,7 +48,7 @@ _SYSTEM_PROMPT = (
 
 @dataclass(frozen=True)
 class UnsupportedClaim:
-    """A fact in an answer that the data does not state."""
+    """An answer claim that is unsupported by the retrieved evidence."""
 
     claim: str
     kind: str
@@ -71,7 +73,7 @@ def _parse(reply: str) -> list[UnsupportedClaim]:
 async def find_unsupported_claims(
     question: str, answer: str, evidence: str
 ) -> list[UnsupportedClaim]:
-    """Return the facts in the answer that the evidence does not support."""
+    """Return the claims in the answer that the evidence does not support."""
     model = chat_model(
         get_settings().answer_check_model, temperature=0.0, reasoning_effort="low"
     )
@@ -91,14 +93,14 @@ async def find_unsupported_claims(
 
 
 def is_sampled() -> bool:
-    """Return whether to check the current answer."""
+    """Determine whether to sample the answer for verification."""
     return random.random() < get_settings().answer_check_rate
 
 
 async def check_answer(
     question: str, answer: str, evidence: str, *, model: str, tools: list[str]
 ) -> None:
-    """Check an answer and log the result."""
+    """Verify an answer and log the number of unsupported claims of each type."""
     claims = await find_unsupported_claims(question, answer, evidence)
     kinds = Counter(claim.kind for claim in claims)
     logger.log(

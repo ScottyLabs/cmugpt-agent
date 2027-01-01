@@ -1,6 +1,6 @@
 """Building catalog loaded from buildings.json.
 
-buildings.json maps the building codes that CMU Maps uses to building names.
+`buildings.json` maps CMU Maps building codes to display names.
 The system prompt lists the catalog so that the model can translate a place
 name into a code.
 """

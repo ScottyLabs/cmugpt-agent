@@ -1,8 +1,8 @@
-"""Daily spending limit for each user.
+"""Daily model usage limit for each user.
 
-Every model request reports its cost, and the limit applies to the total of a
-user's day. Cost is a fairer measure than tokens, because cached input and small
-models cost a fraction of the price of other tokens.
+Track per-user daily model costs rather than token counts to account for
+differences in model pricing and cached input. Costs are reported by OpenRouter,
+or estimated in graph.py when a cancelled request reports none.
 
 Usage is stored in PostgreSQL next to user memory, so it survives deployments
 and is shared between worker processes. Without a database, usage is kept in
@@ -10,7 +10,7 @@ process memory.
 
 The limit is checked before each request. A request that exceeds the limit
 still completes, and later requests are rejected. If the database cannot be
-reached, requests are allowed, so that a failure here does not stop the service.
+reached, requests are allowed so that a failure here does not stop the service.
 
 `user_id` comes from the request body, so the limit relies on the Surface to
 authenticate users and on AGENT_SHARED_SECRET to restrict direct callers.
@@ -31,10 +31,10 @@ _ANONYMOUS_KEY = "anonymous"
 # Maximum time to wait for a database connection, in seconds.
 _POOL_TIMEOUT_SECONDS = 2.0
 
-# The limit resets at midnight for the people who use the service.
+# Reset daily usage at midnight in Pittsburgh.
 _CAMPUS_TIME_ZONE = ZoneInfo("America/New_York")
 
-# Usage in US dollars by (day, user) when no database is configured.
+# Usage in USD by (day, user) when no database is configured.
 _local_usage: dict[tuple[date, str], float] = {}
 
 
@@ -42,7 +42,9 @@ class DailyLimitError(Exception):
     """Raised when a user has reached the daily limit."""
 
     def __init__(self) -> None:
-        super().__init__("You have reached today's usage limit. It resets at midnight.")
+        super().__init__(
+            "You have reached today's usage limit. It resets at midnight Pittsburgh time."
+        )
 
 
 def _today() -> date:
@@ -51,7 +53,7 @@ def _today() -> date:
 
 
 async def spent_today(user_id: str | None) -> float:
-    """Return what the user's requests have cost today, in US dollars."""
+    """Return today's recorded model usage cost in USD."""
     key = (_today(), user_id or _ANONYMOUS_KEY)
     pool = database_pool()
     if pool is None:
@@ -78,9 +80,9 @@ async def ensure_within_daily_limit(user_id: str | None) -> None:
 
 
 async def record_cost(user_id: str | None, cost_usd: float) -> None:
-    """Add a cost to the user's total for today and delete earlier days.
+    """Record a model cost for today and remove expired usage records.
 
-    Log a failure instead of raising it, because the answer is already complete.
+    Usage recording is best-effort and must not interrupt response delivery.
     """
     if cost_usd <= 0:
         return

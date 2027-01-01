@@ -1,4 +1,4 @@
-"""Learn facts about the user from a completed exchange.
+"""Extract new user facts and update existing memory after a chat exchange.
 
 Extraction runs in the background after the response and is rate limited per
 user. The extraction model returns new facts and corrections to stored facts.
@@ -41,10 +41,10 @@ _EXTRACTION_SYSTEM = (
     "- No transient or one-off details (today's plan, a single lookup, the "
     "answer to the current question).\n"
     "- No sensitive data beyond what the user volunteered.\n"
-    "- Use `replace` when the user's message makes a stored fact outdated or "
-    "wrong. Give the number of that fact and the corrected fact. For example, "
+    "- Use `replace` when the latest user message corrects or supersedes a "
+    "stored fact. Include its numbered ID and updated text. For example, "
     "'I moved to Donner' replaces 'Lives in Mudge' with 'Lives in Donner'. Do "
-    "not also put the corrected fact in `add`.\n"
+    "not also put the updated fact in `add`.\n"
     "- Each fact is under 120 characters. Do not restate stored facts.\n"
     '- If nothing qualifies, output {"add": [], "replace": []}.'
 )
@@ -96,7 +96,7 @@ class _MemoryEdits:
     """Changes to a user's facts that the extraction model requested."""
 
     add: list[str] = field(default_factory=list)
-    # Corrected text by the number of the stored fact it replaces.
+    # Updated text by the numeric ID of the stored fact it replaces.
     replace: dict[int, str] = field(default_factory=dict)
 
 
@@ -112,7 +112,7 @@ def _fact_texts(entries: object) -> list[str]:
 
 
 def _parse_edits(raw: str) -> _MemoryEdits:
-    """Return the edits in the first JSON value of the model's reply.
+    """Parse memory edits from the first JSON value in the model response.
 
     Ignore text around the JSON and entries with the wrong shape. A plain array
     is read as a list of new facts.
@@ -153,7 +153,7 @@ async def learn(
     if not _learn_allowed(user_id):
         return 0.0
 
-    # Number the stored facts so that the model can name the ones to correct.
+    # Assign numeric IDs so the extraction model can identify facts to replace.
     existing = await relevant_facts(store, user_id, user_text)
     known = "\n".join(
         f"{number}. {item_text(item)}" for number, item in enumerate(existing, start=1)

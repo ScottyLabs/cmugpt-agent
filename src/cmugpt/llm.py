@@ -1,7 +1,7 @@
-"""Create OpenRouter chat model clients and read what their requests cost.
+"""Create OpenRouter chat clients and extract model usage costs.
 
-The agent graph, memory extraction, and title generation all get their clients
-here. Clients are cached by configuration, so HTTP connections are reused.
+The agent graph, answer verification, memory extraction, and title generation
+use these clients. They are cached by configuration to reuse HTTP connections.
 """
 
 from functools import lru_cache
@@ -16,19 +16,20 @@ from .settings import get_settings
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 
-# Maximum time to wait for a response to begin, and for each later part of it.
+# Maximum time to wait for a response to start and for each later chunk, in seconds.
 # Without a limit, a stalled provider would hold the request open indefinitely.
 REQUEST_TIMEOUT_SECONDS = 45.0
 
-# Maximum length of a reply, including its reasoning. Typical answers use under 500.
-# OpenRouter reserves the cost of the longest possible reply, so without a limit it rejects requests while the account still has credit for them.
+# Maximum reply length in tokens, including reasoning. Typical answers use under 500.
+# OpenRouter reserves credit for the longest possible reply.
+# Without a limit, it rejects requests that the remaining credit could still cover.
 _MAX_REPLY_TOKENS = 8_000
 
 
 class _OpenRouterModel(ChatOpenAI):
-    """A chat model that keeps the cost OpenRouter reports for a streamed reply.
+    """Chat model that preserves the cost OpenRouter reports for streamed replies.
 
-    LangChain keeps it only for replies that are not streamed.
+    LangChain preserves it only for replies that are not streamed.
     """
 
     def _convert_chunk_to_generation_chunk(
@@ -59,7 +60,7 @@ def _build(
     body: dict[str, Any] = {}
     if stream_usage:
         # Request the usage in the final streamed chunk.
-        # The daily limit then uses the actual cost instead of an estimate.
+        # The daily limit then uses the reported cost instead of an estimate.
         extra["stream_usage"] = True
     if reasoning_effort:
         body["reasoning"] = {"effort": reasoning_effort}
@@ -108,12 +109,12 @@ def chat_model(
 
 
 def reported_tokens(reply: BaseMessage) -> int:
-    """Return the number of tokens the provider reported for a reply, or 0 if none."""
+    """Return the provider-reported token count of a reply, or 0 if missing."""
     usage = getattr(reply, "usage_metadata", None) or {}
     return int(usage.get("total_tokens") or 0)
 
 
 def reported_cost(reply: BaseMessage) -> float:
-    """Return the cost the provider reported for a reply in US dollars, or 0 if none."""
+    """Return the provider-reported cost of a reply in USD, or 0 if missing."""
     usage = reply.response_metadata.get("token_usage") or {}
     return float(usage.get("cost") or 0.0)

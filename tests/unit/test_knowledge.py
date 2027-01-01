@@ -1,7 +1,7 @@
 """Unit tests for the index of the student guide and the official CMU pages.
 
 The pages and the embeddings are served over local HTTP. With DATABASE_URL set,
-as in CI, the saved copy is tested against PostgreSQL.
+as in CI, persistence is tested against PostgreSQL.
 """
 
 import asyncio
@@ -149,7 +149,7 @@ async def test_saved_copy_is_loaded_after_a_restart(
         pytest.skip("needs PostgreSQL")
     async with serve(campus.app, port):
         await memory.setup_store()
-        # The commit hook uses the developer's database, so put its index back.
+        # Restore the developer's original index, because tests can use their database.
         saved = index.PageIndex()
         await saved.load()
         try:

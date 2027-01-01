@@ -1,9 +1,9 @@
-"""Live evaluation of the tools the model chooses for a question.
+"""Live evaluation of model tool selection.
 
 Each question is sent once with the real prompt and tools, and only the first
-model pass is checked. The index of CMU pages is built first, and the passages it
-finds are sent as they are in a real turn. The map questions are answered in
-full. Run this after changing the prompt, the tools, or the model.
+model pass is checked. The page index is built first so that each question
+includes the passages it would have in a real turn. Map questions run until the
+answer is complete. Run this after changing the prompt, the tools, or the model.
 """
 
 import asyncio
@@ -26,13 +26,13 @@ from cmugpt.settings import get_settings
 # The tests share one event loop because the model client keeps its connections open.
 pytestmark = [pytest.mark.live, pytest.mark.asyncio(loop_scope="module")]
 
-# Share of questions that must be handled correctly.
+# Fraction of questions that must be handled correctly.
 # Some questions are ambiguous, and model output varies between runs.
 _REQUIRED_ACCURACY = 0.9
 _MAX_CONCURRENT_REQUESTS = 10
 
 # Campus questions and the tool groups that can answer them.
-# Most of them contain no word that identifies the group.
+# Most questions do not explicitly identify their tool group.
 CAMPUS_QUESTIONS = {
     "How late is Hunt?": "guide eats",
     "prereqs for 15-251": "courses",
@@ -101,12 +101,12 @@ MAP_QUESTIONS = {
 
 @dataclass(frozen=True)
 class FirstPass:
-    """What the model did first with a question."""
+    """The model's first response to a question."""
 
     calls: list[dict[str, Any]]
     text: str
-    # Whether the supplied CMU pages are enough. The answer links to one of them,
-    # or the model only asks for a map before it answers.
+    # Whether the model relied on the retrieved CMU pages.
+    # It then links to one of them or requests only a map.
     uses_pages: bool
 
 
@@ -148,7 +148,7 @@ async def _first_passes(questions: list[str]) -> list[FirstPass]:
 
 
 def _check(total: int, wrong: list[str]) -> None:
-    """Print the mistakes and fail if there are too many."""
+    """Report incorrect selections and fail if accuracy falls below the threshold."""
     accuracy = 1 - len(wrong) / total
     print(f"{accuracy:.0%} of {total} correct")
     for mistake in wrong:

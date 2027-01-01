@@ -1,8 +1,9 @@
-"""Run one chat turn: moderation, the agent, and learning from the exchange.
+"""Coordinate moderation, agent execution, and memory extraction for a chat turn.
 
-The agent starts at the same time as the moderation check, so the check adds no
-delay unless it takes longer than the model's first words. Nothing is sent to
-the user, and no tool runs, until the user's message has passed.
+Input moderation and the agent start at the same time to shorten the wait for
+the first text. The agent can load tools, retrieve context, and call the model
+before moderation completes. Sending text to the user and running tools wait for
+its result.
 """
 
 import asyncio
@@ -31,7 +32,7 @@ TURN_TIMEOUT_SECONDS = 120.0
 
 
 async def _learn(user_id: str, query: str, answer: str) -> None:
-    """Store the facts that the exchange reveals about the user."""
+    """Extract facts about the user from the exchange and record the cost."""
     cost = await learn(await ensure_store(), user_id, query, answer)
     await record_cost(user_id, cost)
 
@@ -122,7 +123,9 @@ async def stream_turn(
         yield ("done", payload)
     finally:
         # Stop the agent if the message was blocked or the client disconnected.
-        # asyncio.wait does not pass on a cancellation of this task, whereas gather would. After a disconnect, Starlette cancels this task repeatedly, which would interrupt the agent while it stops the model.
+        # Use asyncio.wait, because gather would forward cancellations of this task.
+        # Starlette cancels this task repeatedly after a client disconnects.
+        # Forwarding those would interrupt the agent while it closes the model request.
         agent.cancel()
         await asyncio.wait([agent])
 

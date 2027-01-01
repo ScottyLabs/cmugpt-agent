@@ -1,9 +1,8 @@
-"""The tool that the model calls to attach a campus map to its answer.
+"""Model-callable tool for attaching interactive campus maps.
 
-The model decides whether an answer needs a map and what it shows. The building
-codes are limited to the catalog, and the map guard in maps/inference.py
-validates them again before building the payload. The tool returns only a
-confirmation message.
+The model selects the buildings to show. Building codes are limited to the
+catalog, and the map guard in maps/inference.py validates them again before
+building the payload. The tool returns a confirmation message and no route data.
 
 This module is separate from maps/inference.py so that inference has no
 LangChain dependency.

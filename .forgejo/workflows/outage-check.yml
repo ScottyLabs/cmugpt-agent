@@ -5,7 +5,7 @@ on:
     - cron: "0 * * * *"
   workflow_dispatch:
 
-# Two runs at the same time could each open an issue.
+# Prevent concurrent checks from opening duplicate outage issues.
 concurrency:
   group: outage-check
   cancel-in-progress: false

@@ -86,7 +86,7 @@ async def test_tools_keep_working_after_the_server_restarts(
         assert await call(tool, "first") == "echo first"
     log: list[str] = []
     async with serve(mcp_app(log), port):
-        # The new server does not know the old session.
+        # The new server does not recognize the old session.
         assert await call(tool, "second") == "echo second"
         assert log == ["session", "second"]
         await connection.close()

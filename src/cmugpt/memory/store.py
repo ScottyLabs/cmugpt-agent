@@ -299,14 +299,14 @@ async def _setup_postgres_store(store: Any, db_url: str) -> None:
             await asyncio.sleep(0.1)
         try:
             await store.setup()
-            # Cost of each user's requests today (see usage_limits.py).
+            # Daily model usage cost per user (see usage_limits.py).
             await conn.execute(
                 "CREATE TABLE IF NOT EXISTS agent_memory.daily_usage ("
                 "day date NOT NULL, user_id text NOT NULL, "
                 "cost_usd double precision NOT NULL, "
                 "PRIMARY KEY (day, user_id))"
             )
-            # Passages of campus pages (see knowledge/index.py).
+            # Campus page passages and their embeddings (see knowledge/index.py).
             await conn.execute(
                 "CREATE TABLE IF NOT EXISTS agent_memory.campus_passages ("
                 "key text PRIMARY KEY, url text NOT NULL, title text NOT NULL, "

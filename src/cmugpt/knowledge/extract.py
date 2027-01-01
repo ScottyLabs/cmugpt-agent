@@ -1,4 +1,4 @@
-"""Extract readable sections from web pages and Markdown files."""
+"""Extract sections of text from web pages, Markdown files, and calendars."""
 
 import re
 from dataclasses import dataclass, field
@@ -44,7 +44,7 @@ _BLOCK_TAGS = frozenset(
 )
 _HEADING_TAGS = frozenset(("h1", "h2", "h3", "h4"))
 
-# Passages are about this long, so that a few of them fit in a prompt.
+# Maximum passage length. Several passages of this size fit in a prompt.
 PASSAGE_MAX_CHARS = 1_500
 # Shorter sections are joined with the next one.
 _PASSAGE_MIN_CHARS = 300
@@ -56,7 +56,7 @@ class Section:
 
     heading: str
     text: str
-    # What a question is compared with, if it is not the heading and the text.
+    # Optional text used for embedding instead of the heading and body.
     # A section with a topic stays in one passage, even if it is long.
     topic: str = ""
 
@@ -122,10 +122,10 @@ class _PageParser(HTMLParser):
             self._add(data)
 
     def _start_table_or_text(self) -> None:
-        """Start a section at each edge of a table, under the same heading.
+        """Keep tables in separate sections under the current heading.
 
-        A table then becomes its own passage. Rows that are separated from the
-        header row would be misread, for example as the hours of another day.
+        This helps keep header rows with their data, which preserves context such as
+        the day that each column of opening hours applies to.
         """
         self.sections.append(Section(self.sections[-1].heading, ""))
 
@@ -242,18 +242,18 @@ def _format_days(first: date, last: date) -> str:
 
 
 def _semester(day: date) -> str:
-    """Return the semester of a date, with classes starting in January, May, and August."""
+    """Return the semester of a date, based on approximate start dates."""
     if day < date(day.year, 5, 17):
         return f"Spring {day.year}"
     return f"{'Summer' if day < date(day.year, 8, 16) else 'Fall'} {day.year}"
 
 
 def parse_calendar(calendar: str) -> list[Section]:
-    """Return one section per event of an iCalendar file, each with the full calendar.
+    """Build a section for each calendar event with the full calendar as context.
 
-    Semesters have events with the same names, such as the drop deadline. A
-    question about one matches its event, and the full calendar then shows which
-    semester each date belongs to.
+    Different semesters have events with the same name, such as the drop
+    deadline. Each event is embedded separately, and the full calendar shows
+    which semester a date belongs to.
     """
     days: dict[str, list[date]] = {}
     for event in _unfold_calendar(calendar):

@@ -1,4 +1,4 @@
-"""Tests for the scheduled outage check against a small copy of the issue API."""
+"""Test outage detection against a mock Forgejo issue API."""
 
 import json
 from types import SimpleNamespace
@@ -12,7 +12,7 @@ from cmugpt.outage_check import AGENT, find_problems, update_issue
 
 
 class Issues:
-    """Keep issues and comments the way the Forgejo API does."""
+    """Store issues and comments like the Forgejo API."""
 
     def __init__(self, *titles: str) -> None:
         self.issues: list[dict[str, Any]] = [
@@ -62,7 +62,7 @@ async def test_one_issue_follows_an_outage_from_start_to_end() -> None:
     both = {"Courses": "timeout", "Bus": "HTTP 500"}
     assert await tracker.update(both) == "updated issue #2"
     assert tracker.issues[1]["title"] == "Bark outage: Courses, Bus"
-    assert tracker.comments == [(2, "Services that are down now: Courses, Bus.")]
+    assert tracker.comments == [(2, "Services currently affected: Courses, Bus.")]
 
     assert await tracker.update({}) == "closed issue #2"
     assert tracker.issues[1]["state"] == "closed"
@@ -88,7 +88,7 @@ async def test_failed_requests_to_the_tracker_are_not_hidden() -> None:
 
 @pytest.fixture
 def services(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[Any]]:
-    """Replace the services. Each tool gives its listed results in order, then works."""
+    """Stub the services. Each tool returns its listed results, then succeeds."""
     results: dict[str, list[Any]] = {}
     expected = {lookup.tool: lookup.expected for lookup in outage_check.LOOKUPS}
 

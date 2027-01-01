@@ -22,8 +22,8 @@ _ready_cache: tuple[float, bool] | None = None
 async def health() -> JSONResponse:
     """Report service status, the deployed commit, memory, and campus data.
 
-    Campus data does not affect the HTTP status, because the agent still answers
-    without them and an MCP outage should not fail a deployment.
+    Campus-data health is reported separately from the HTTP status so an MCP
+    outage does not fail an otherwise healthy deployment.
     """
     # Cache the readiness result briefly to limit database queries.
     # The check queries the memory store, and this endpoint is unauthenticated.

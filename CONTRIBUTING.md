@@ -196,13 +196,13 @@ CI runs the hooks and the unit tests, and Kennel deploys the branch as a [previe
 
 ### Testing in the web app
 
-Kennel's comment on the pull request links to your preview's agent. Opening that link switches Surface staging to your agent, so you can test the change in the web app:
+Kennel posts a preview link on the pull request. Open it to test your branch's Agent in the staging web app:
 
 1. Sign in at <https://cmugpt-surface-web-staging.scottylabs.net>.
-1. Open the agent link from Kennel's comment in the same browser. It redirects to Surface staging, which shows a banner with the pull request number and commit. If Surface reports that the preview is not running, wait for the deployment to finish and open the link again.
-1. Send messages as usual. To switch back to the staging agent, click "Use the staging agent" in the banner.
+1. Open the Agent link from Kennel's comment in the same browser. It redirects to the staging web app, which shows a banner with the pull request number and commit. If the web app reports that the preview is not running, wait for the deployment to finish and open the link again.
+1. Send messages as usual. To switch back to the staging Agent, click "Use the staging agent" in the banner.
 
-The selection applies only to your browser and expires after 12 hours. Chats are stored by Surface staging, so the staging agent and your preview share them. Memory is stored by each agent, and your preview starts with an empty memory. Kennel removes the preview when the pull request is merged or closed, and the link then stops working.
+The selection applies only to your browser and expires after 12 hours. The staging web app stores chat history, so conversations remain available when you switch between Agents. Each Agent deployment has its own memory store, and a new preview starts with no saved memories. Kennel removes the preview when the pull request is merged or closed, and the link then stops working.
 
 ### Review
 

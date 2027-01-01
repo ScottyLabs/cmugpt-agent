@@ -1,8 +1,11 @@
 """Input and output moderation using OpenAI's moderation endpoint.
 
-User messages are screened while the agent prepares its answer, and nothing is
-sent to the user before the message has passed. Finished answers are screened
-before the final payload is returned. A flagged answer is replaced.
+Input moderation runs while the agent prepares its answer, and nothing is sent to
+the user until it completes. Output moderation checks the complete answer before
+the final payload is returned. A flagged answer is replaced in that payload,
+although its text may already have been streamed. If the endpoint is unavailable,
+both checks allow the text.
+
 Self-harm categories take priority and return campus support resources instead
 of a refusal.
 """
@@ -22,7 +25,7 @@ logger = logging.getLogger(__name__)
 _MODERATION_MODEL = "omni-moderation-latest"
 _TIMEOUT_SECONDS = 4.0
 
-# Time to reuse the verdict for a text, in seconds.
+# TTL for cached moderation decisions, in seconds.
 # The first message of a chat is checked for both the answer and the chat title.
 _VERDICT_TTL_SECONDS = 120.0
 _MAX_CACHED_VERDICTS = 1_000
@@ -91,16 +94,16 @@ def _exceeded(scores: dict, thresholds: dict[str, float]) -> list[str]:
     return flagged
 
 
-# Running and recent checks by the hash of the endpoint and text.
-# Each entry has the time at which it expires.
+# In-flight and cached moderation checks keyed by endpoint and text hash.
+# Each entry includes its expiration time.
 _verdicts: dict[str, tuple[float, asyncio.Task[Verdict | None]]] = {}
 
 
 async def moderate_text(text: str) -> Verdict:
     """Classify ``text`` with the moderation endpoint.
 
-    Requests for the same text share one check. Returns ALLOW if the API key is
-    unset, the text is empty, or the request fails.
+    Concurrent and recent requests for the same text share one check. Returns
+    ALLOW if the API key is unset, the text is empty, or the request fails.
     """
     text = text.strip()
     if not text or not get_settings().openai_api_key:

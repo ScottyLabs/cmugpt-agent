@@ -1,8 +1,8 @@
-"""Share one connection to the CMU MCP server between all requests.
+"""Share one MCP connection between all requests in a process.
 
 Opening an MCP session takes several round trips, so a session per tool call
-would add more than a second to each call. This module keeps one session open,
-reopens it after a failure, and refreshes the tool list in the background.
+would slow down every lookup. This module keeps one session open, reopens it
+after a failure, and refreshes the tool list in the background.
 """
 
 import asyncio
@@ -33,15 +33,15 @@ CONNECT_TIMEOUT_SECONDS = 5.0
 # Time to wait after a failed connection before trying again.
 # Requests during this time continue without campus tools instead of waiting.
 RETRY_DELAY_SECONDS = 15.0
-# Age at which the tool list is refreshed in the background.
+# Refresh interval for the cached tool list, in seconds.
 TOOLS_TTL_SECONDS = 300.0
 
 # Time to keep an idle HTTP connection open.
 # The httpx default of 5 seconds would close it between most user messages.
 _KEEPALIVE_SECONDS = 120.0
 
-# Error code the MCP client reports when the server no longer knows the session.
-# The server forgets its sessions when it restarts.
+# Error code the MCP client reports when the server does not recognize the session.
+# Server restarts invalidate existing sessions.
 _SESSION_TERMINATED = 32600
 
 
@@ -68,7 +68,7 @@ def _http_client(
 
 
 def _is_session_failure(exc: Exception) -> bool:
-    """Return whether the error means the session is unusable.
+    """Check whether an error has made the session unusable.
 
     Errors that concern one call, such as invalid arguments, leave the session
     open because other requests share it.
@@ -101,8 +101,8 @@ class McpConnection:
     async def _hold_session(self, ready: asyncio.Future[ClientSession]) -> None:
         """Open a session and keep it open until this task is cancelled.
 
-        The MCP client must be entered and exited in the same task, so each
-        session belongs to one of these tasks.
+        Each session is owned by a task because MCP's async context manager must be
+        entered and exited in the same task.
         """
         session: ClientSession | None = None
         try:
@@ -192,8 +192,8 @@ class McpConnection:
     # Tool list.
 
     async def _refresh_tools(self) -> None:
-        """Load the tool list and restart its lifetime."""
-        # A failed refresh is retried after a short delay, and the old list is kept.
+        """Refresh the cached tool list and reset its expiration."""
+        # Retain the cached tool list and retry failed refreshes after a short delay.
         self._tools_expire_at = time.monotonic() + RETRY_DELAY_SECONDS
         async with asyncio.timeout(2 * CONNECT_TIMEOUT_SECONDS):
             self._tools = await load_mcp_tools(cast(ClientSession, self))

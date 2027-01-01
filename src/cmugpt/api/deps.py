@@ -59,9 +59,9 @@ def require_shared_secret(
 async def read_json_object(request: Request) -> Mapping[str, Any]:
     """Read the request body as a JSON object.
 
-    Raise HTTP 413 once the body exceeds the size limit, and HTTP 400 if it is
-    not a JSON object. The size is counted while reading, because a chunked
-    request has no Content-Length header.
+    Enforce the size limit while reading the body, including chunked requests
+    without a Content-Length header. Raise HTTP 413 if the body is too large and
+    HTTP 400 if it is not a JSON object.
     """
     body = bytearray()
     async for chunk in request.stream():
@@ -76,7 +76,7 @@ async def read_json_object(request: Request) -> Mapping[str, Any]:
     except ValueError as exc:
         raise HTTPException(
             status_code=HTTPStatus.BAD_REQUEST,
-            detail="Request body must be valid JSON object.",
+            detail="Request body must be a valid JSON object.",
         ) from exc
     if not isinstance(payload, Mapping):
         raise HTTPException(

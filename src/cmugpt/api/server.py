@@ -78,7 +78,7 @@ async def _lifespan(_: FastAPI) -> AsyncGenerator[None]:
                 "refuse every request until it is configured."
             )
     await setup_store()
-    # Load the campus tools now so that the first user does not wait for them.
+    # Warm the MCP tool cache at startup to reduce first-request latency.
     # An MCP outage must not stop the service from starting.
     spawn("load campus tools", load_campus_tools())
     start_indexing()

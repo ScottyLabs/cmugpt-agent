@@ -125,8 +125,8 @@ def _maps_from_show_map(call: dict[str, Any]) -> CmuMaps | None:
 def requested_map(tool_invocations: list[dict[str, Any]]) -> CmuMaps:
     """Return the map that the model requested for this turn, or an empty payload.
 
-    The most recent valid call of maps_show_map is used. A turn without such a call
-    has no map.
+    Use the most recent valid `maps_show_map` call. Omit the map if no valid call
+    was made.
     """
     # The query text is not searched for a building.
     # Pattern matching alone would, for example, treat "hi" as a building code.

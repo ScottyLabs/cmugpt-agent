@@ -11,7 +11,7 @@ Bark has two services:
 - The Surface ([cmugpt-surface](https://git.cmu.dev/ScottyLabs/cmugpt-surface)) is the web application and its server. It authenticates users, stores chats, and forwards each message to the Agent.
 - The Agent (this repository) answers each message. It runs a LangGraph agent that calls models through OpenRouter and uses the campus tools the question needs. The checked answer is streamed back to the Surface.
 
-Campus data comes from the CMU MCP server ([mcp-server](https://git.cmu.dev/ScottyLabs/mcp-server)), which provides tools for maps, courses, dining, the student guide, and PRT buses over the Model Context Protocol. The Agent also keeps its own searchable index of the student guide and about 85 official CMU pages. OpenAI provides the embeddings for memory and page search, and the moderation endpoint. User memory, the page index, and the daily cost of each user are stored in PostgreSQL, which needs the pgvector extension.
+Campus data comes from the CMU MCP server ([mcp-server](https://git.cmu.dev/ScottyLabs/mcp-server)), which provides tools for maps, courses, dining, the student guide, and PRT buses over the Model Context Protocol. The Agent also keeps its own searchable index of the student guide and about 85 official CMU pages. OpenAI provides embeddings for memory and page retrieval, as well as content moderation. PostgreSQL stores user memory, the page index, and daily model usage costs. Semantic search over user memory uses the pgvector extension.
 
 ```mermaid
 flowchart TB
@@ -37,14 +37,16 @@ flowchart TB
 
 ## Request lifecycle
 
-Each request goes through six stages:
+Each request goes through the stages below. Some of them overlap: moderation runs alongside the first stages of the agent's work, and the answer is streamed while the model writes it.
 
-1. Validation. The Surface sends the message, the chat history, and a hashed user identifier. The Agent checks the request size and how much the user has spent today. No model is called until these checks pass.
-1. Moderation. `turn.py` screens the message with OpenAI's moderation endpoint while the agent prepares its answer, so the check adds little or no delay. Nothing is sent to the user and no tool runs until the message has passed.
-1. Preparation. `planning.py` loads the campus tools, opens the memory store, and limits the length of the chat history. Every request receives all the tools except the groups the user has disabled, and the model decides which ones to call. All requests share one MCP session, which `mcp_client.py` keeps open.
-1. Execution. `graph.py` runs the LangGraph graph. The graph adds the current date, the facts stored about the user, and the passages of CMU pages that best match the message, then alternates between model calls and tool calls until the model produces a final answer. Campus tools requested together run in parallel, and the model must answer after six rounds of tool calls. Results are reused for a short time. If a lookup fails, a recent result can take its place with a note about its age. Tool output is marked as untrusted data, and the system prompt tells the model not to follow instructions in it.
-1. Verification. `guards.py` checks the text as the model writes it. An answer that exposes a secret or copies a long passage of the system prompt is withheld. The `maps/` package validates the map request against the building catalog, and the complete answer is moderated before the final response is sent.
-1. Delivery. The answer is streamed to the Surface as Server-Sent Events. After the answer is complete, a background task extracts facts about the user from the exchange. It stores new facts for later conversations and corrects the ones that are out of date. For a sample of the answers that used campus data, `answer_check.py` asks a small model whether the data supports each fact and logs the result.
+1. Validation. The Surface sends the message, the chat history, and a hashed user identifier. The Agent validates the request size and checks the user's recorded model usage for the day. No model is called until these checks pass.
+1. Input moderation. `turn.py` sends the message to OpenAI's moderation endpoint and starts the agent at the same time, which shortens the wait for the first text. The agent can prepare the request, retrieve context, and call the model before the check completes, but nothing is sent to the user and no tool runs until then. If the moderation request itself fails, the message is allowed.
+1. Preparation. `planning.py` loads the campus tools, opens the memory store, and limits the length of the chat history. Every request includes all available tools except the groups the user has disabled, and the model decides which ones to call. All requests in a process share one MCP session, which `mcp_client.py` keeps open.
+1. Retrieval. The LangGraph graph in `graph.py` first builds the request-specific context: the current date, the stored facts recalled for the user, and the passages of CMU pages that best match the message.
+1. Execution. The graph then alternates between model calls and tool calls until the model produces a final answer. Campus tools requested together run in parallel, and the model must answer after six rounds of tool calls. Tool results are cached for a limited time that depends on how often the data changes. If a lookup fails, the agent can use a stale cached result and disclose its age. Tool output is marked as untrusted data, and the system prompt tells the model not to follow instructions in it.
+1. Streaming and guards. The answer is streamed to the Surface as Server-Sent Events while the model writes it. `guards.py` checks the text before it is sent and stops the stream if the answer exposes a secret or copies a long passage of the system prompt.
+1. Final response. The `maps/` package validates the requested map against the building catalog, and the complete answer is moderated. The `done` event then carries the final response. An answer that was stopped by a guard or flagged by moderation is replaced in this response, although some or all of its text may already have been streamed.
+1. Background work. One task extracts facts about the user from the exchange, stores the new ones for later conversations, and corrects the ones that are out of date. For a sample of the answers that used campus data, `answer_check.py` asks a small model which claims the retrieved evidence does not support. It logs the number and type of those claims without their text. Neither task delays the response.
 
 Memory contains only facts extracted from conversations and facts a user asks Bark to remember. Raw chat messages are not stored. Users can view and delete their facts through the Surface, and each user's memory is stored in a separate namespace.
 
@@ -66,21 +68,21 @@ cmugpt-agent/
 │   │
 │   ├── settings.py             # Environment variables
 │   ├── schema.py               # Request and response models
-│   ├── turn.py                 # One chat turn: moderation, the agent, and learning
+│   ├── turn.py                 # Moderation, agent execution, and memory extraction for a turn
 │   ├── planning.py             # Tools, memory, and history for each request
 │   ├── graph.py                # LangGraph control flow
 │   ├── prompts.py              # System prompt construction
-│   ├── llm.py                  # OpenRouter model clients
+│   ├── llm.py                  # OpenRouter chat clients and model usage costs
 │   ├── mcp_client.py           # Shared MCP session and tool list
 │   ├── mcp_tools.py            # Campus tools and group filtering
 │   ├── tool_execution.py       # Parallel tool calls, time limits, and failures
-│   ├── tool_cache.py           # Recent tool results
+│   ├── tool_cache.py           # Cached tool results
 │   ├── guards.py               # Deterministic output checks
-│   ├── answer_check.py         # Sampled check of answers against their sources
+│   ├── answer_check.py         # Sampled verification of answers against retrieved evidence
 │   ├── moderation.py           # OpenAI moderation for input and output
 │   ├── openai_api.py           # Shared client for moderation and embeddings
 │   ├── relay.py                # OpenAI relay for staging and preview deployments
-│   ├── usage_limits.py         # Per-user daily cost limit
+│   ├── usage_limits.py         # Daily model usage limit per user
 │   ├── title.py                # Chat title generation
 │   ├── background.py           # Tasks that finish after the response
 │   ├── outage_check.py         # Scheduled check of the production services
@@ -201,7 +203,7 @@ The service is configured through environment variables, which `settings.py` loa
 
 | Variable | Purpose |
 | -- | -- |
-| `OPENROUTER_API_KEY` | OpenRouter key for chat, memory extraction, and chat titles. Required to answer requests |
+| `OPENROUTER_API_KEY` | OpenRouter key for chat, answer verification, memory extraction, and chat titles. Required to answer requests |
 | `OPENAI_API_KEY` | OpenAI key for embeddings and moderation. If unset, moderation is skipped, the page index is not built, and users with more than 40 facts get their most recent facts instead of the most relevant ones. Without the index, guide questions use the MCP server. Staging and preview deployments store the relay token here instead |
 | `OPENAI_BASE_URL` | Base URL for embedding and moderation requests. If unset, requests go directly to OpenAI. The `staging` and `preview` profiles set it to the production relay |
 | `OPENAI_RELAY_TOKEN` | Token that staging and preview deployments use to authenticate with the relay. Only the `prod` profile sets it. If unset, the relay forwards no requests |
@@ -210,7 +212,7 @@ The service is configured through environment variables, which `settings.py` loa
 | `MCP_SERVER_URL` | Base URL of the CMU MCP server, including the `/mcp` path. Required for campus data. If unset, the agent answers without campus tools |
 | `AGENT_SHARED_SECRET` | Bearer token the Surface sends with every request. If unset, `/agent/*` and `/memory/*` return HTTP 503 |
 | `AGENT_ALLOW_UNAUTHENTICATED` | Set to `1` to accept requests without `AGENT_SHARED_SECRET`. For local development only. The service does not start in production with this set |
-| `ALLOWED_MODELS` | Comma-separated OpenRouter models a request may name. Other models are rejected with HTTP 400. Defaults to the Surface's model list and the models of its previous version. Update it with that list, and deploy the Agent first when a model is added |
+| `ALLOWED_MODELS` | Comma-separated OpenRouter models a request may name. Other models are rejected with HTTP 400. Defaults to the models the Surface offers and those of its previous release. Keep it in sync with the Surface, and deploy the Agent before adding a model there |
 | `AGENT_ENV` | Set to `production` to require `DATABASE_URL` and an `AGENT_SHARED_SECRET` of at least 32 characters at startup. The `prod`, `staging`, and `preview` profiles of `secretspec.toml` set it |
 | `ALLOWED_ORIGINS` | Comma-separated browser origins allowed by CORS. Default `https://cmugpt.com` |
 | `PORT` | Listening port. Default `5055` |
@@ -219,13 +221,13 @@ The service is configured through environment variables, which `settings.py` loa
 | `DEFAULT_MODEL` | Model for requests that do not name one. Default `openai/gpt-6-luna` |
 | `FALLBACK_MODEL` | Model OpenRouter uses when the requested one is unavailable. Default `meta/muse-ember-1.1`. Set it to an empty value to disable the fallback |
 | `CHAT_REASONING_EFFORT` | OpenRouter reasoning effort for chat answers. Default `low`. Higher levels delay the first visible text. If empty, each model uses its own default |
-| `INDEX_PAGES` | Set to `0` to run without the index of CMU pages. The `preview` profile does, and its guide questions use the MCP server |
-| `DAILY_COST_LIMIT_USD` | Model cost each user can reach per day, in US dollars. Default `0.05`. To change it in a deployment, set it in OpenBao |
-| `ANSWER_CHECK_RATE` | Share of the answers based on campus data to check, from 0 to 1. Default `0.05`. Set it to `0` to disable the check. To change it in a deployment, set it in OpenBao |
-| `ANSWER_CHECK_MODEL` | Model that checks answers. Default `meta/muse-ember-1.1`. Use a different model from the one that answers |
+| `INDEX_PAGES` | Set to `0` to disable the page index. The `preview` profile disables it, so guide questions in previews use the MCP server |
+| `DAILY_COST_LIMIT_USD` | Daily model usage limit per user, in USD. Default `0.05`. To change it in a deployment, set it in OpenBao |
+| `ANSWER_CHECK_RATE` | Fraction of campus-data answers sampled for verification, from 0 to 1. Default `0.05`. Set it to `0` to disable verification. To change it in a deployment, set it in OpenBao |
+| `ANSWER_CHECK_MODEL` | Model that verifies sampled answers. Default `meta/muse-ember-1.1`. Choose a different model from the one that writes the answers |
 | `TITLE_MODEL` | Model for chat titles. Default `qwen/qwen3.7-flash` |
 | `MEMORY_EXTRACTION_MODEL` | Model for background fact extraction. Default `qwen/qwen3.7-flash` |
-| `CMU_MAPS_URL` | Address of CMU Maps, used to build map links. Default `https://cmumaps.com`. It must match `CMU_MAPS_ORIGIN` in the Surface, which rejects other addresses |
+| `CMU_MAPS_URL` | CMU Maps base URL, used to build map links. Default `https://cmumaps.com`. It must match `CMU_MAPS_ORIGIN` in the Surface, which rejects other origins |
 
 Production does not use a `.env` file. Its `AGENT_SHARED_SECRET` is set so that only the Surface can call the service (see [Deployment](#deployment)).
 
@@ -308,13 +310,15 @@ Request fields for `/agent/respond` and `/agent/respond/stream`:
 
 The streaming endpoint sends several types of events. `status` events report progress while tools run, and `delta` events carry the answer text as it is generated. A `map` event is sent when the answer includes a campus map, and a `memory` event when a fact is saved or removed. The stream ends with a `done` event that contains the complete response, or with an `error` event if the request fails.
 
-Most of the input is the system prompt and the tool list, which are the same for every user. `graph.py` marks where they end so that the model provider can reuse them at a tenth of the price. Put anything that changes between requests after them, in the context message.
+The system prompt and tool definitions form a mostly stable prompt prefix. `graph.py` adds a cache marker after it, which OpenRouter translates for each provider. Keep request-specific context in the separate context message so the prefix remains eligible for caching. Cached input to the default model costs about a tenth of the regular input price, and the discount varies by model.
 
-Each user can spend up to `DAILY_COST_LIMIT_USD` per day, based on the cost that OpenRouter reports for each model call. At $0.05, that is about 140 messages with the default model and about 50 with the most expensive one the Surface offers. Once the limit is reached, requests return HTTP 429 until midnight in Pittsburgh.
+Before each request, the Agent compares the user's recorded model usage cost for the day with `DAILY_COST_LIMIT_USD`. Once the limit is reached, requests return HTTP 429 until midnight in Pittsburgh. Costs are recorded after each model call, so the request that crosses the limit still completes. They come from OpenRouter, or from an estimate when an answer is cancelled before its usage is reported. If the recorded usage cannot be read, requests are allowed. At $0.05, the limit allows an estimated 140 messages per day with the default model and 50 with the most expensive one the Surface offers.
 
 ## Campus pages
 
-`knowledge/pages.json` lists the official pages in the index. The student guide is added automatically. To add a page, append an entry with its address:
+The Agent fetches the student guide and the official pages listed in `knowledge/pages.json`, extracts their text, and splits it into passages. Each passage is stored with its embedding, and a search returns the passages closest to the query with a link to the original page.
+
+The student guide is included automatically. To add an official page, append an entry to `pages.json`:
 
 ```json
 {"url": "https://www.cmu.edu/idplus/idcards/fees.html"}
@@ -322,11 +326,11 @@ Each user can spend up to `DAILY_COST_LIMIT_USD` per day, based on the cost that
 
 | Field | Description |
 | -- | -- |
-| `url` | Page to read and to link in answers |
-| `source` | Optional. Address to read instead, such as the calendar feed behind a calendar page |
+| `url` | Page to index and to link in answers |
+| `source` | Optional. Address to fetch instead of `url`, such as the calendar feed behind a calendar page |
 | `max_passages` | Optional. Number of passages to keep from the start of a long page |
 
-Choose pages that state facts in their own text. Pages that load their content with JavaScript cannot be read. The index is refreshed once a day, and a page that cannot be read keeps its last text.
+Choose pages with substantive content in the fetched HTML. Pages that rely entirely on client-side rendering are unsupported. The index refreshes daily and retains previously indexed content when a page cannot be fetched.
 
 ## Testing
 
@@ -375,9 +379,9 @@ Changes reach production when a maintainer releases `staging` to `main`. The rel
 
 ### Outage alerts
 
-Every hour, a [scheduled workflow](.forgejo/workflows/outage-check.yml) checks the production agent and makes one real lookup for each campus service: dining, courses, course search, maps, bus, and guide. It runs outside the agent, so it also notices when the agent itself is down.
+Every hour, a [scheduled workflow](.forgejo/workflows/outage-check.yml) checks the production agent and makes one real lookup for each campus service: dining, courses, course search, maps, bus, and guide. The workflow runs independently of the Agent, so it can also detect outages of the Agent itself.
 
-A service that fails three attempts in a row is reported in an issue in this repository, titled `Bark outage: <services>`. Forgejo notifies everyone who watches the repository. The check comments on the issue when the list of services changes, and closes it once they all respond again.
+A service that fails three attempts in a row is reported in an issue in this repository, titled `Bark outage: <services>`. Forgejo notifies everyone who watches the repository. The check comments on the issue when the list of affected services changes, and closes it once they have all recovered.
 
 Forgejo runs scheduled workflows only from `main`. To run the same check locally without opening an issue, use:
 

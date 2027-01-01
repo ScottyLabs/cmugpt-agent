@@ -17,8 +17,7 @@ from langgraph.store.base import BaseStore, SearchItem
 from ..guards import strip_block_markers
 from .store import FACTS, has_index, is_valid_user_id, item_text, now_iso, search
 
-# Users with at most this many facts have all of them included in the prompt.
-# This needs no embedding request, and no relevant fact can be missed.
+# Include all facts for users at or below this limit without an embedding request.
 _RECALL_ALL_FACTS = 40
 # Number of most relevant facts to include for users with more facts.
 _RECALL_TOP_FACTS = 15
@@ -106,11 +105,11 @@ def _keyword_matches(items: list[SearchItem], query: str) -> list[SearchItem]:
 async def relevant_facts(
     store: BaseStore, user_id: str, query: str
 ) -> list[SearchItem]:
-    """Return the facts to consider for the query, newest first.
+    """Select facts for the query and return them newest first.
 
-    Return every fact if the user has at most _RECALL_ALL_FACTS. Otherwise,
-    return the facts most similar to the query, or the most recent ones if
-    semantic search is unavailable.
+    Select every fact if the user has at most _RECALL_ALL_FACTS. Otherwise,
+    select the facts most similar to the query, or the most recent ones if
+    semantic search is unavailable. Similarity affects only the selection.
     """
     namespace = (user_id, FACTS)
     facts = await search(store, namespace, None, _RECALL_ALL_FACTS + 1)
@@ -159,10 +158,9 @@ def _clean_fact(text: str) -> str:
 async def replace_fact(
     store: BaseStore, user_id: str, existing: SearchItem, text: str
 ) -> bool:
-    """Replace the wording of a stored fact that is out of date.
+    """Update an existing fact without changing its ID, source, or creation time.
 
-    Keep the fact's id, source, and creation time. Return False and change
-    nothing if the new text is empty.
+    Return False and change nothing if the new text is empty.
     """
     text = _clean_fact(text)
     if not text:
@@ -176,7 +174,7 @@ async def replace_fact(
 
 
 async def find_fact(store: BaseStore, user_id: str, text: str) -> SearchItem | None:
-    """Return the stored fact with exactly this text, ignoring case and spacing."""
+    """Find an exact match after normalizing case and whitespace."""
     wanted = " ".join(text.split()).lower()
     for item in await search(store, (user_id, FACTS), None, MAX_FACTS):
         if item_text(item).lower() == wanted:

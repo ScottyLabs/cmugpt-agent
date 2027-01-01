@@ -1,8 +1,8 @@
-"""Reuse recent results of the campus tools.
+"""Cache the results of the campus tools.
 
-Campus data is the same for every user, so a result can serve several requests.
-An older copy also stands in for a service that is temporarily unavailable, when
-the data changes slowly enough for the copy to be useful.
+Campus data is the same for every user, so one result can serve several requests.
+When a lookup fails, use a stale cached result only within the tool's fallback
+window.
 """
 
 import json
@@ -18,19 +18,19 @@ from .mcp_tools import tool_group
 
 @dataclass(frozen=True)
 class _Lifetime:
-    """How long a result is used, in seconds."""
+    """Maximum ages of a cached result, in seconds."""
 
-    # A result of at most this age replaces a request.
+    # Maximum age for serving a cached result without making a new request.
     fresh: float
-    # A result of at most this age is used when a request fails.
+    # Maximum age for serving a stale result after a failed lookup.
     fallback: float
 
 
 _MINUTE, _HOUR, _DAY = 60.0, 3_600.0, 86_400.0
 _LIFETIMES = {
-    # Arrival predictions are wrong within a minute or two.
+    # Bus arrival predictions become stale quickly.
     "bus": _Lifetime(fresh=15.0, fallback=0.0),
-    # Results say whether a location is open now.
+    # Dining results include whether a location is currently open.
     "eats": _Lifetime(fresh=_MINUTE, fallback=30 * _MINUTE),
     "courses": _Lifetime(fresh=_HOUR, fallback=7 * _DAY),
     "maps": _Lifetime(fresh=_DAY, fallback=7 * _DAY),
@@ -48,14 +48,14 @@ def _key(name: str, arguments: dict[str, Any]) -> str:
 
 
 def _lifetime(name: str) -> _Lifetime | None:
-    """Return the lifetime of a tool's results, or None if they are not kept."""
+    """Return the lifetime of a tool's results, or None if they are not cached."""
     if name == SHOW_MAP_TOOL_NAME:
         return None
     return _LIFETIMES.get(tool_group(name) or "")
 
 
 def store(name: str, arguments: dict[str, Any], result: str) -> None:
-    """Keep a successful result."""
+    """Cache a successful result."""
     if _lifetime(name) is None:
         return
     key = _key(name, arguments)
@@ -66,7 +66,7 @@ def store(name: str, arguments: dict[str, Any], result: str) -> None:
 
 
 def fresh(name: str, arguments: dict[str, Any]) -> str | None:
-    """Return a result that is recent enough to use instead of a request."""
+    """Return a fresh cached result, if available."""
     lifetime, saved = _lifetime(name), _results.get(_key(name, arguments))
     if lifetime is None or saved is None or time.time() - saved[0] > lifetime.fresh:
         return None
@@ -74,7 +74,7 @@ def fresh(name: str, arguments: dict[str, Any]) -> str | None:
 
 
 def fallback(name: str, arguments: dict[str, Any]) -> str | None:
-    """Return an older result to use after a failure, with a note about its age."""
+    """Return a stale result within the fallback window, with a note about its age."""
     lifetime, saved = _lifetime(name), _results.get(_key(name, arguments))
     if lifetime is None or saved is None or time.time() - saved[0] > lifetime.fallback:
         return None
@@ -87,5 +87,5 @@ def fallback(name: str, arguments: dict[str, Any]) -> str | None:
 
 
 def clear() -> None:
-    """Forget all results."""
+    """Clear the tool result cache."""
     _results.clear()

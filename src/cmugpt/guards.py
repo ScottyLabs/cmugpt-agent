@@ -5,8 +5,8 @@ output independently, without calling a model. They detect secrets and system
 prompt leaks in both complete and streamed answers, and they compute the
 response's confidence.
 
-The guards never rewrite the meaning of an answer. An answer that leaks the
-prompt is replaced as a whole, and secrets are redacted in place.
+Guards redact secrets and replace prompt leaks without attempting to rewrite
+factual claims.
 
 Known prompt injection patterns are rejected before the model is called.
 """
@@ -40,7 +40,7 @@ ECHO_SAFE_SNIPPETS = (
     REFUSAL_TEXT,
 )
 
-# Number of characters at the start of an answer that are checked for a refusal.
+# Number of characters at the start of an answer to check for a refusal.
 # A later "I can't" usually qualifies one detail of an otherwise useful answer.
 _REFUSAL_SCAN_CHARS = 200
 
@@ -100,7 +100,7 @@ _BEARER_TOKEN_RE = re.compile(r"(?i)\bbearer\s+([A-Za-z0-9._~+/=-]{30,})")
 # A leak is a passage of at least _LEAK_MIN_CHARS characters copied from the prompt.
 # Shorter overlaps are common in honest answers, such as a list of supported topics.
 _LEAK_MIN_CHARS = 160
-# Passages are found by looking up overlapping slices of this many characters.
+# Detect prompt matches using overlapping slices of this many characters.
 _LEAK_GRAM = 32
 
 
@@ -108,8 +108,8 @@ _LEAK_GRAM = 32
 def _leak_grams(protected_prompt: str) -> frozenset[str]:
     """Return every _LEAK_GRAM-character slice of the normalized prompt.
 
-    A set lookup takes the same time for any prompt length. Phrases the model may
-    repeat are replaced by a NUL byte, so that no slice matches across the gap.
+    The set makes lookup time independent of the prompt length. Phrases the model
+    may repeat are replaced by a NUL byte so that no slice matches across the gap.
     """
     corpus = _normalize(protected_prompt)
     for snippet in ECHO_SAFE_SNIPPETS:
@@ -121,10 +121,10 @@ def _leak_grams(protected_prompt: str) -> frozenset[str]:
 
 
 class _LeakDetector:
-    """Find passages copied from the system prompt in text that arrives in pieces.
+    """Detect copied system-prompt passages across streaming chunks.
 
-    The text is normalized like the prompt, so that changed case, spacing, or
-    quotes do not hide a copied passage.
+    Text is normalized in the same way as the prompt, so changes in case, spacing,
+    or quotation marks do not hide a copied passage.
     """
 
     def __init__(self, protected_prompt: str) -> None:
@@ -140,7 +140,7 @@ class _LeakDetector:
         self.found = False
 
     def feed(self, text: str) -> None:
-        """Scan the next piece of text and set `found` once a passage is copied."""
+        """Scan the next chunk and set `found` once it completes a copied passage."""
         for char in text:
             position = self._position
             self._position += 1
@@ -169,7 +169,7 @@ class _LeakDetector:
 
 
 def _leaks_prompt(text: str, protected_prompt: str) -> bool:
-    """Return whether the text contains a passage copied from the prompt."""
+    """Check whether the text contains a passage copied from the prompt."""
     detector = _LeakDetector(protected_prompt)
     detector.feed(text)
     return detector.found
@@ -263,7 +263,7 @@ class StreamScrubber:
 
     Sent text cannot be retracted, so the scrubber holds back the end of the
     stream while it could still be part of a leak, a secret, or a reasoning tag.
-    Ordinary text is held for only _LEAK_GRAM characters. Text that matches the
+    Other text is held for fewer than _LEAK_GRAM characters. Text that matches the
     system prompt is held until it either stops matching or is long enough to
     count as a leak. After a detection, the scrubber emits nothing more, and the
     graph replaces the stored answer with the refusal.
@@ -294,7 +294,7 @@ class StreamScrubber:
         return bool(_OPENROUTER_KEY_RE.search(region))
 
     def _partial_secret_start(self) -> int:
-        """Return where an unfinished secret at the end of the buffer begins."""
+        """Return the offset of a potential partial secret at the end of the buffer."""
         text = self._unemitted
         start = len(text)
         for value in self._secrets:
@@ -389,7 +389,7 @@ def canned_refusal_response() -> AgentResponse:
 
 
 def _looks_like_refusal(text: str) -> bool:
-    """Return whether the answer opens with a refusal."""
+    """Check whether the answer opens with a refusal."""
     opening = _normalize(text[:_REFUSAL_SCAN_CHARS])
     return any(marker in opening for marker in REFUSAL_MARKERS)
 
@@ -398,7 +398,8 @@ def compute_thought(lookups: list[dict[str, Any]], response_text: str) -> Though
     """Compute the response's confidence and reasoning from how it was produced.
 
     `lookups` records the data tools that ran this turn. Each has a `name` and an
-    `ok` flag. The model does not report its own confidence. The values are:
+    `ok` flag. The model does not report its own confidence. Each outcome has a
+    fixed value:
 
     * 0.9: every lookup returned data
     * 0.7: answered from general knowledge

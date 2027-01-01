@@ -52,9 +52,9 @@ class _RememberArgs(BaseModel):
     replaces: str | None = Field(
         default=None,
         description=(
-            "The exact text of a remembered fact that this one corrects or "
-            "makes outdated, for example 'Lives in Mudge' when the user has "
-            "moved. Omit when nothing stored is contradicted."
+            "Exact text of an existing fact that the new fact corrects or "
+            "supersedes, for example 'Lives in Mudge' when the user has moved. "
+            "Omit when nothing stored is contradicted."
         ),
     )
 
@@ -98,7 +98,7 @@ def build_memory_tools(store: BaseStore, user_id: str) -> list[BaseTool]:
 
     async def _remember(fact: str, replaces: str | None = None) -> MemoryWriteResult:
         normalized_fact = " ".join(fact.split())
-        # Correct an outdated fact in place so that both versions are not kept.
+        # Replace outdated facts in place to avoid conflicting memories.
         if replaces:
             outdated = await find_fact(store, user_id, replaces)
             if outdated and await replace_fact(

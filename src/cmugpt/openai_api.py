@@ -10,7 +10,7 @@ from .settings import get_settings
 _OPENAI_URL = "https://api.openai.com/v1"
 
 # Time to keep an idle connection open, in seconds.
-# A new connection would roughly double the time of a short request.
+# Reusing connections avoids repeated connection setup.
 _KEEPALIVE_SECONDS = 120.0
 
 # Shared HTTP client and the event loop it belongs to.
@@ -36,7 +36,7 @@ async def close_client() -> None:
 
 
 def base_url() -> str:
-    """Return the address of OpenAI or of the configured relay."""
+    """Return the configured OpenAI API or relay base URL."""
     return get_settings().openai_base_url.rstrip("/") or _OPENAI_URL
 
 

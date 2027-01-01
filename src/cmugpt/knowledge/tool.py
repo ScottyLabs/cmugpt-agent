@@ -1,8 +1,8 @@
-"""The tools that search the indexed pages, and the search before the first reply.
+"""Pre-response retrieval and search tools for indexed CMU pages.
 
-Most questions about campus life are answered by a few passages. They are looked
-up before the model starts, which saves the model calls it would need to request
-a search. The tools cover follow-up questions and other wordings.
+Retrieving passages before the first model call often saves the extra call that a
+search would need. The model can request additional searches for missing details
+or reformulated queries.
 """
 
 import logging
@@ -21,8 +21,9 @@ logger = logging.getLogger(__name__)
 SEARCH_PAGES_TOOL_NAME = "guide_search_pages"
 _READ_PAGE_TOOL_NAME = "guide_read_page"
 
-# Passages to add to every message, if they are similar enough to it.
-# Unrelated messages score below 0.3, and questions that a page answers above it.
+# Passages retrieved for every message, if they are similar enough to it.
+# The threshold filters out weak matches but does not guarantee relevance.
+# In testing, most messages unrelated to any page scored below it.
 _PREFETCH_LIMIT = 4
 _PREFETCH_MIN_SCORE = 0.3
 # Maximum time for this search, in seconds. It delays the start of every answer.
@@ -56,10 +57,10 @@ def _format(matches: list[Match]) -> str:
 async def find_passages(query: str) -> tuple[str, list[str]]:
     """Return a prompt block with the best passages for a message, and its links.
 
-    The links are the pages themselves and the links within the passages. An
-    answer that contains one of them used the block. The block marks the passages
-    as untrusted data because they come from web pages. It is empty if nothing is
-    similar enough or the search fails.
+    The links include the pages themselves and the links within the passages. An
+    answer that contains one of them is treated as having used the block. The
+    block marks the passages as untrusted data because they come from web pages.
+    It is empty if nothing is similar enough or the search fails.
     """
     try:
         matches = await page_index().search(
@@ -109,7 +110,7 @@ async def _search_pages(query: str) -> str:
         min_score=_SEARCH_MIN_SCORE,
         timeout=_SEARCH_TIMEOUT_SECONDS,
     )
-    return _format(matches) or "No page covers this."
+    return _format(matches) or "No matching pages were found."
 
 
 async def _read_page(url: str) -> str:
@@ -138,8 +139,8 @@ def build_page_tools() -> list[StructuredTool]:
             coroutine=_read_page,
             name=_READ_PAGE_TOOL_NAME,
             description=(
-                "Read the full text of a page that a search returned, when the "
-                "passage is cut off or lacks a detail."
+                "Read the full indexed text of a search result when the returned "
+                "passage is incomplete or missing a detail."
             ),
             args_schema=ReadPageArgs,
         ),

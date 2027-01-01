@@ -1,12 +1,13 @@
 """Semantic index of the student guide and official CMU pages.
 
-The index is small enough to keep in memory, where a search takes a few
-milliseconds. PostgreSQL stores a copy, so that a restart does not have to read
-and embed every page again. Passages are kept apart from user memory, because
-thousands of them in the same vector index could hide a user's own facts.
+The index is small enough to keep in memory, where ranking the passages takes a
+few milliseconds. It is persisted in PostgreSQL so pages do not need to be
+fetched and embedded again after a restart. Passages are stored separately from
+user memory, because thousands of them in the same vector index could crowd out
+a user's own facts.
 
-The pages are read again once a day. A page that cannot be read keeps its
-earlier passages.
+The index refreshes once a day. A page that cannot be fetched keeps its earlier
+passages.
 """
 
 import asyncio
@@ -39,17 +40,19 @@ from .extract import (
 
 logger = logging.getLogger(__name__)
 
-# Embedding settings. Shorter vectors than those of user memory are accurate enough for a few hundred passages, and they make the in-memory search faster.
+# Embedding settings.
+# The vectors are shorter than those of user memory to keep in-memory search fast.
+# They are accurate enough for an index of this size.
 _EMBED_MODEL = "text-embedding-3-large"
 _EMBED_DIMS = 1024
 _EMBED_TIMEOUT_SECONDS = 30.0
 _BATCH_SIZE = 16
 # Pause between batches when requests go through the relay.
-# The relay limits the embedding volume per minute for all staging deployments,
-# and indexing must leave room for user requests.
+# The relay limits embedding volume per minute across all of its clients.
+# Indexing must leave room for user requests.
 _RELAY_PAUSE_SECONDS = 15.0
 
-# Age at which the pages are read again, and the delay after a failed attempt.
+# Time between refreshes, and the retry delay after a failed refresh.
 REFRESH_INTERVAL = timedelta(days=1)
 _RETRY_DELAY = timedelta(minutes=15)
 
@@ -59,7 +62,7 @@ _USER_AGENT = "campus-page-indexer/1.0"
 # Larger responses are skipped. The largest page in the list is about 150 KB.
 _MAX_PAGE_BYTES = 3 * 1024 * 1024
 
-# A line on this many pages of one site belongs to a menu or footer.
+# Treat text repeated across this many pages as site navigation or footer content.
 _BOILERPLATE_PAGES = 4
 
 # Maximum number of passages from one page in a search result.
@@ -70,26 +73,26 @@ _GUIDE_URL = "https://cmu.guide"
 
 @dataclass(frozen=True)
 class Passage:
-    """A part of a page. `url` is the page to cite."""
+    """An indexed passage and its citation URL."""
 
     url: str
     title: str
     heading: str
     text: str
-    # Time at which the page was read.
+    # Time at which the page was fetched.
     read_at: datetime
-    # What a question is compared with, if it is not the heading and the text.
+    # Optional text used for embedding instead of the heading and body.
     topic: str = ""
 
     @property
     def key(self) -> str:
-        """Identify the content, so that unchanged passages keep their vectors."""
+        """Compute a stable passage key to reuse embeddings for unchanged content."""
         content = "\n".join((self.url, self.title, self.heading, self.text, self.topic))
         return hashlib.sha256(content.encode()).hexdigest()
 
     @property
     def search_text(self) -> str:
-        """Return the text that questions are compared with."""
+        """Return the text used for semantic search."""
         return f"{self.title}\n{self.topic or f'{self.heading}\n{self.text}'}"
 
 
@@ -103,7 +106,7 @@ class Match:
 
 @dataclass(frozen=True)
 class _Page:
-    """A page as read from its source."""
+    """Fetched page content and source metadata."""
 
     url: str
     title: str
@@ -125,10 +128,10 @@ async def _embed(texts: list[str], timeout: float) -> list["array[float]"]:
 async def _read_official_page(
     client: httpx.AsyncClient, entry: dict[str, Any]
 ) -> _Page:
-    """Read one page of pages.json.
+    """Fetch one page listed in pages.json.
 
-    `source` names the address to read when it differs from the page to cite,
-    and `max_passages` keeps only the beginning of a long page.
+    `source` is the address to fetch if it differs from the page to cite.
+    `max_passages` keeps only the start of a long page.
     """
     url = entry["url"]
     response = await client.get(entry.get("source", url))
@@ -147,7 +150,7 @@ def _official_entries() -> list[dict[str, Any]]:
 
 
 async def _read_official_pages() -> list[_Page]:
-    """Read the pages in pages.json and skip the ones that fail."""
+    """Fetch the pages listed in pages.json, skipping the ones that fail."""
     entries = _official_entries()
     limit = asyncio.Semaphore(_MAX_CONCURRENT_FETCHES)
 
@@ -172,7 +175,7 @@ async def _read_official_pages() -> list[_Page]:
 
 
 async def _read_guide_pages() -> list[_Page]:
-    """Read the student guide through the MCP server."""
+    """Fetch the student guide through the MCP server."""
     connection = get_connection()
     if connection is None:
         return []
@@ -211,7 +214,7 @@ async def _read_guide_pages() -> list[_Page]:
 
 
 def _without_boilerplate(pages: list[_Page]) -> list[_Page]:
-    """Remove the lines that repeat across the pages of a site."""
+    """Remove text that repeats across the pages of a site, such as menus and footers."""
 
     def lines(page: _Page) -> set[str]:
         return {line for s in page.sections for line in s.text.split("\n")}
@@ -259,7 +262,7 @@ async def _wait(seconds: float) -> None:
 
 
 class PageIndex:
-    """The passages with their vectors."""
+    """In-memory index of passages and their embeddings."""
 
     def __init__(self) -> None:
         self._passages: list[Passage] = []
@@ -274,7 +277,7 @@ class PageIndex:
 
     @property
     def read_at(self) -> datetime | None:
-        """Return when the pages were last read."""
+        """Return when pages were last fetched."""
         return max((passage.read_at for passage in self._passages), default=None)
 
     def status(self) -> dict[str, Any]:
@@ -297,7 +300,7 @@ class PageIndex:
     async def search(
         self, query: str, *, limit: int, min_score: float, timeout: float
     ) -> list[Match]:
-        """Return the passages most similar to the query, best first.
+        """Return matching passages ranked by similarity.
 
         Passages with the same text and different topics count once.
         """
@@ -337,15 +340,18 @@ class PageIndex:
         return "\n\n".join(dict.fromkeys(parts))
 
     def _lacks_guide(self) -> bool:
-        """Return whether the guide should be in the index but is not."""
+        """Check whether the index is missing the student guide.
+
+        The guide is expected only if an MCP server is configured.
+        """
         return get_connection() is not None and not any(
             passage.url.startswith(_GUIDE_URL) for passage in self._passages
         )
 
     async def refresh(self, *, guide_only: bool = False) -> None:
-        """Read the pages, embed the passages that changed, and save the result.
+        """Fetch the pages, embed the changed passages, and persist the index.
 
-        `guide_only` skips the official pages, which then stay as they are.
+        With `guide_only`, the official pages keep their current passages.
         """
         guide = await _read_guide_pages()
         official = [] if guide_only else await _read_official_pages()
@@ -353,7 +359,7 @@ class PageIndex:
         if not pages:
             raise RuntimeError("no page could be read")
         passages = _passages_of(pages, datetime.now(UTC))
-        # Keep the earlier passages of pages that could not be read this time.
+        # Keep the earlier passages of pages that could not be fetched this time.
         read = {page.url for page in pages}
         passages += [p for p in self._passages if p.url not in read]
 
@@ -376,7 +382,7 @@ class PageIndex:
         await self._save()
 
     async def _save(self) -> None:
-        """Replace the copy in PostgreSQL, if a database is configured."""
+        """Replace the persisted index, if a database is configured."""
         pool = database_pool()
         if pool is None:
             return
@@ -400,7 +406,7 @@ class PageIndex:
                 )
 
     async def load(self) -> None:
-        """Load the copy in PostgreSQL, if there is one."""
+        """Load the persisted index, if there is one."""
         pool = database_pool()
         if pool is None:
             return
@@ -427,13 +433,13 @@ class PageIndex:
         )
 
     def _time_to_refresh(self) -> timedelta:
-        """Return the time until the pages are a day old."""
+        """Return the time until the next scheduled refresh."""
         if self.read_at is None:
             return timedelta()
         return self.read_at + REFRESH_INTERVAL - datetime.now(UTC)
 
     async def keep_current(self) -> None:
-        """Load the index, then read the pages again whenever they are a day old.
+        """Load the persisted index, then refresh it once a day.
 
         The guide comes from the MCP server, which can be down while the official
         pages are available. A missing guide is therefore retried on its own.
@@ -465,7 +471,7 @@ def page_index() -> PageIndex:
 
 
 def start_indexing() -> None:
-    """Start keeping the index current, unless it is turned off.
+    """Start background indexing if it is enabled.
 
     Embeddings require OPENAI_API_KEY. Without the index, questions about campus
     life use the guide tools of the MCP server.
@@ -477,7 +483,7 @@ def start_indexing() -> None:
 
 
 async def stop_indexing() -> None:
-    """Stop keeping the index current."""
+    """Stop the background indexing task."""
     global _task
     task, _task = _task, None
     if task is not None:

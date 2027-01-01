@@ -1,8 +1,8 @@
-"""Search over the student guide and official CMU pages.
+"""Semantic search over the student guide and official CMU pages.
 
-Submodules: extract (text of web pages and calendars), index (reading, embedding,
-and searching the pages), and tool (the tools and the search before the first
-reply). pages.json lists the official pages.
+`extract` parses pages and calendars, `index` builds and searches the passage
+index, and `tool` provides pre-response retrieval and model-callable search
+tools. pages.json lists the official pages.
 """
 
 from .index import page_index, start_indexing, stop_indexing

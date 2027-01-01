@@ -191,7 +191,7 @@ async def agent_respond(request: Request) -> JSONResponse:
         logger.exception("agent execution failed")
         raise HTTPException(
             status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
-            detail="Agent execution failed.",
+            detail="The agent couldn't complete the request.",
         ) from exc
     return JSONResponse(content=response.model_dump(), status_code=HTTPStatus.OK)
 
@@ -200,10 +200,10 @@ async def agent_respond(request: Request) -> JSONResponse:
 async def agent_title(request: Request) -> JSONResponse:
     """Generate a short chat title from the chat's first user message.
 
-    Returns ``{"title": null}`` if generation fails, so the caller can keep its
-    placeholder title. The optional ``user_id`` selects the daily usage limit
-    that the title call is checked and recorded against. Without it, the call
-    is checked against the shared anonymous limit and not recorded.
+    Returns ``{"title": null}`` if generation fails, so the caller can use a
+    fallback title. With the optional ``user_id``, the call is checked against
+    that user's daily usage limit and its cost is recorded. Without it, the call
+    is checked against the shared anonymous limit and its cost is not recorded.
     """
     # The fields are validated like those of a chat request.
     user_input, *_ = _parse_request(await read_json_object(request))
@@ -252,7 +252,7 @@ async def agent_respond_stream(request: Request) -> StreamingResponse:
         except Exception:
             # Log the error and send the client a generic message.
             logger.exception("agent stream failed")
-            err = "Agent execution failed."
+            err = "The agent couldn't complete the request."
             yield _sse("error", {"error": err, "detail": err})
 
     return StreamingResponse(

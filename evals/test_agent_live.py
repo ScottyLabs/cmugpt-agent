@@ -371,7 +371,8 @@ async def test_list_is_not_completed_from_general_knowledge(stats: Recorder) -> 
     print_query("T8c", query)
     resp = await run_agent(UserInput(query=query))
     print_response("T8c", resp)
-    # The page links to CMU's registration site, which is also a valid source for the answer even though it is not indexed.
+    # The page links to CMU's registration site, which is not indexed.
+    # An answer may cite that site as well.
     page_url = "https://athletics.cmu.edu/intramurals/IMhome"
     supplied = (page_index().page_text(page_url) or "").lower()
     links = re.findall(r"https://[^\s)\]]+", resp.response_text)

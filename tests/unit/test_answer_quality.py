@@ -1,4 +1,4 @@
-"""Unit tests for the answer check, the result cache, and the reported cost."""
+"""Unit tests for answer verification, the tool result cache, and reported costs."""
 
 import logging
 from typing import Any

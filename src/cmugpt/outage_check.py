@@ -1,10 +1,10 @@
 """Check the production services and report an outage as an issue.
 
 A scheduled workflow runs this check (.forgejo/workflows/outage-check.yml). It
-runs outside the agent, so it also notices when the agent itself is down.
+runs independently of the agent, so it can also detect agent outages.
 
-One issue stays open during an outage. Its title lists the services that are
-down, and the check closes it once they all respond again.
+One issue stays open during an outage. Its title lists the affected services,
+and the check closes it once they have all recovered.
 """
 
 import asyncio
@@ -26,7 +26,8 @@ MCP_URL = "https://api.mcp-server.scottylabs.org/mcp"
 TITLE_PREFIX = "Bark outage: "
 
 _TIMEOUT_SECONDS = 20.0
-# A service must fail every attempt, so a restart or a short network error is not reported.
+# Report a service only if every attempt fails.
+# Restarts and brief network errors are then ignored.
 _ATTEMPTS = 3
 _RETRY_DELAY_SECONDS = 60.0
 _MAX_REASON_CHARS = 300
@@ -34,7 +35,7 @@ _MAX_REASON_CHARS = 300
 
 @dataclass(frozen=True)
 class Lookup:
-    """A campus lookup whose result is known to contain a certain text."""
+    """A campus service probe with an expected response substring."""
 
     service: str
     tool: str
@@ -42,7 +43,8 @@ class Lookup:
     expected: str
 
 
-# The health endpoint of the MCP server reports success even when the services behind it are down, so the check makes one real request to each of them.
+# The MCP server's health endpoint reports success even when a campus service is down.
+# The check therefore makes a real request to each service.
 LOOKUPS = (
     Lookup("Dining", "eats_get_all_dining_locations", {}, "locations found"),
     Lookup("Courses", "courses_fetch_course_by_id", {"course_id": "15-122"}, "15-122"),
@@ -59,7 +61,7 @@ LOOKUPS = (
 
 
 async def _agent_problem() -> str | None:
-    """Return why the agent is not healthy, or None if it is."""
+    """Return the health check failure reason, or None if healthy."""
     async with httpx.AsyncClient(timeout=_TIMEOUT_SECONDS) as client:
         response = await client.get(AGENT_HEALTH_URL)
     if response.is_success:
@@ -68,7 +70,7 @@ async def _agent_problem() -> str | None:
 
 
 async def _lookup_problem(connection: McpConnection, lookup: Lookup) -> str | None:
-    """Return why a campus lookup does not work, or None if it does."""
+    """Return the lookup failure reason, or None on success."""
     result = await connection.call_tool(lookup.tool, lookup.arguments)
     text = "".join(getattr(block, "text", "") for block in result.content)
     if result.isError:
@@ -121,20 +123,21 @@ async def find_problems() -> dict[str, str]:
 
 def _describe(problems: dict[str, str]) -> str:
     """Return the text of the issue."""
-    # Indented code keeps text from a failed service from being read as Markdown.
+    # Indent the error text so it is not rendered as Markdown.
     reasons = "\n\n".join(
         f"**{service}**\n\n    {' '.join(reason.split())}"
         for service, reason in problems.items()
     )
     return (
-        "These services did not respond to the scheduled check:\n\n"
+        "The scheduled health check detected failures in the following "
+        "services:\n\n"
         f"{reasons}\n\n"
-        "This issue closes automatically once every service responds again."
+        "This issue will close automatically once all affected services recover."
     )
 
 
 async def update_issue(client: httpx.AsyncClient, problems: dict[str, str]) -> str:
-    """Open, update or close the outage issue, and return what was done.
+    """Open, update, or close the outage issue, and return what was done.
 
     The base URL of `client` is the API address of the repository.
     """
@@ -160,14 +163,14 @@ async def update_issue(client: httpx.AsyncClient, problems: dict[str, str]) -> s
 
     path = f"issues/{issue['number']}"
     if not problems:
-        comment = "Every service responds again."
+        comment = "All affected services have recovered."
         await send("POST", f"{path}/comments", json={"body": comment})
         await send("PATCH", path, json={"state": "closed"})
         return f"closed issue #{issue['number']}"
     if issue["title"] == title:
         return f"issue #{issue['number']} is up to date"
-    # Editing an issue notifies nobody, so a comment announces the change.
-    comment = f"Services that are down now: {', '.join(problems)}."
+    # Post a comment, since editing an issue does not notify watchers.
+    comment = f"Services currently affected: {', '.join(problems)}."
     await send("PATCH", path, json={"title": title, "body": _describe(problems)})
     await send("POST", f"{path}/comments", json={"body": comment})
     return f"updated issue #{issue['number']}"
@@ -179,7 +182,7 @@ async def _run() -> int:
     for service, reason in problems.items():
         print(f"DOWN  {service}: {reason}")
     if not problems:
-        print("All services respond.")
+        print("All services passed the check.")
 
     # Forgejo sets these in every workflow step. Without them, the check only prints.
     token = os.environ.get("FORGEJO_TOKEN")

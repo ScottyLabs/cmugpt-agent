@@ -1,8 +1,8 @@
 """Load the campus tools and apply the user's tool settings.
 
-Every turn binds every tool that the user has not disabled, and the model
-decides which ones to call. The tool list is part of the cached prompt
-prefix, so a fixed list also lets the model provider reuse its cache.
+Each turn binds all campus tools that the user has not disabled, and the model
+selects the ones to call. Tool definitions are part of the prompt prefix, so a
+stable list also keeps the prefix eligible for caching.
 
 Tool results are untrusted data. `tool_execution.py` marks them as untrusted
 before the model sees them.
@@ -26,7 +26,7 @@ TOOL_GROUP_LABELS: dict[str, str] = {
     "bus": "CMU Bus",
 }
 
-# Published tools that are not offered to the model.
+# MCP tools excluded from model access.
 # guide_refresh_index rebuilds the guide's search index for every user.
 _MAINTENANCE_TOOLS = frozenset({"guide_refresh_index"})
 
@@ -105,5 +105,5 @@ async def load_campus_tools() -> list[BaseTool]:
     offered = [tool for tool in published if tool.name not in _MAINTENANCE_TOOLS]
     for tool in offered:
         tool.description = _condense_tool_description(tool.description)
-    # Sort by name so that the order does not depend on the server.
+    # Keep tool order stable for prompt caching.
     return sorted(offered, key=lambda tool: tool.name)

@@ -1,4 +1,4 @@
-"""Run work that should finish after the response has been sent."""
+"""Run background tasks that can finish after the response has been sent."""
 
 import asyncio
 import logging
@@ -7,13 +7,12 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-# Keep strong references to the tasks until they complete.
-# The event loop holds only weak references, so a task could otherwise be dropped.
+# Keep strong references so pending tasks are not garbage-collected before completion.
 _TASKS: set[asyncio.Task[Any]] = set()
 
 
 async def _run(name: str, work: Coroutine[Any, Any, Any]) -> None:
-    """Run the work and log a failure, since no caller receives it."""
+    """Run the background task and log any exceptions."""
     try:
         await work
     except Exception:

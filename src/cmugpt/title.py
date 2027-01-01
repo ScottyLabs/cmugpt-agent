@@ -27,7 +27,7 @@ _SYSTEM_PROMPT = (
 
 
 def _clean(raw: str) -> str | None:
-    """Clean the model's reply into a title, or return None if it is empty."""
+    """Normalize the generated title, returning None if empty."""
     title = raw.strip().split("\n")[0].strip().strip("\"'" + "\u201c\u201d")
     title = title.rstrip(".!?,;:")
     if not title:

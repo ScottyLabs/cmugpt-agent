@@ -1,4 +1,4 @@
-"""Regression tests for user ID validation, fact sanitizing, and the title budget.
+"""Regression tests for user ID validation, fact sanitizing, and title usage limits.
 
 The tests run offline. They clear the OpenAI and OpenRouter keys, stub the
 agent and the title model, and keep usage in memory.
@@ -184,7 +184,7 @@ async def test_recall_block_contains_only_its_own_markers() -> None:
     )
 
 
-# Title token budget
+# Title usage limit
 
 
 async def test_title_rejects_exhausted_user_before_model_call(

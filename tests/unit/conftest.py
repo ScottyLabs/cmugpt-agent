@@ -50,7 +50,7 @@ async def _serve(app: Any, port: int) -> AsyncGenerator[None]:
         app, port=port, log_config=None, timeout_graceful_shutdown=0, ws="none"
     )
     server = uvicorn.Server(config)
-    # Leave the signal handlers of the test process alone.
+    # Keep the signal handlers of the test process.
     server.capture_signals = contextlib.nullcontext  # ty: ignore[invalid-assignment]
     task = asyncio.create_task(server.serve())
     while not server.started:

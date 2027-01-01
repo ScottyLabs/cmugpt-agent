@@ -20,12 +20,13 @@ class Settings(BaseSettings):
 
     model_config = SettingsConfigDict(extra="ignore")
 
-    # OpenRouter key for chat, memory extraction, and chat titles.
+    # OpenRouter key for chat, answer verification, memory extraction, and chat titles.
     openrouter_api_key: str = ""
     # Base URL of the CMU MCP server that publishes the campus tools.
     mcp_server_url: str = ""
-    # OpenAI key for memory embeddings (text-embedding-3-large) and moderation.
-    # Without it, recall orders facts by recency and moderation is skipped.
+    # OpenAI key for embeddings (text-embedding-3-large) and moderation.
+    # Without it, moderation and the page index are disabled.
+    # Memory recall then selects facts by recency instead of relevance.
     # Staging and preview deployments set it to the relay token.
     openai_api_key: str = ""
     # Base URL for embedding and moderation requests, or empty for OpenAI.
@@ -52,8 +53,9 @@ class Settings(BaseSettings):
     allowed_models: str = (
         "openai/gpt-6-luna,meta/muse-ember-1.1,deepseek/deepseek-v4.1-flash-1214,"
         "google/gemini-3.5-flash-lite,"
-        # Models of the previous Surface version. Remove them once no deployed
-        # Surface offers them, because most cost several times as much.
+        # Retain models from the previous Surface release for compatibility.
+        # Remove them once all deployed Surface instances have migrated.
+        # Most of them cost several times as much as the current models.
         "openai/gpt-5.6-luna,deepseek/deepseek-v4-pro,minimax/minimax-m3,z-ai/glm-5.2"
     )
     # Model used when a request does not name one.
@@ -63,17 +65,17 @@ class Settings(BaseSettings):
     # Reasoning effort for chat answers, or empty for the model's own default.
     # More reasoning delays the first visible text.
     chat_reasoning_effort: str = "low"
-    # Whether to build the index of CMU pages. Previews turn it off.
+    # Whether to build the index of CMU pages. Previews disable it.
     index_pages: bool = True
-    # Daily limit for the cost of one user's requests, in US dollars.
+    # Daily model usage limit per user, in USD.
     daily_cost_limit_usd: float = 0.05
-    # Share of the answers based on campus data that a small model checks, from 0 to 1.
+    # Fraction of campus-data answers sampled for verification, from 0 to 1.
     answer_check_rate: float = 0.05
     answer_check_model: str = "meta/muse-ember-1.1"
     title_model: str = "qwen/qwen3.7-flash"
     memory_extraction_model: str = "qwen/qwen3.7-flash"
-    # Address of CMU Maps, which the map links point to.
-    # Keep in sync with CMU_MAPS_ORIGIN in the Surface, which rejects other addresses.
+    # CMU Maps base URL, used to build map links.
+    # Keep in sync with CMU_MAPS_ORIGIN in the Surface, which rejects other origins.
     cmu_maps_url: str = "https://cmumaps.com"
     port: int = 5055
     # Public URL of this deployment. Kennel sets APP_URL in every deployment.
@@ -82,7 +84,7 @@ class Settings(BaseSettings):
     commit_hash: str = ""
     # Set to "production" or "prod" to enforce the production startup checks.
     # They require DATABASE_URL and a shared secret of at least 32 characters.
-    # The prod profile in secretspec.toml sets it.
+    # The prod, staging, and preview profiles in secretspec.toml set it.
     agent_env: str = ""
 
     @property

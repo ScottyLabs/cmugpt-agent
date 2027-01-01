@@ -30,7 +30,7 @@ _MAX_CONCURRENT_TOOLS = 6
 # Tool results are included in subsequent model calls, so the cap limits input costs.
 # The full dining list currently contains about 10,000 characters.
 _RESULT_MAX_CHARS = 12_000
-# Results that report a failure as if it were data.
+# Known tool responses that represent lookup failures rather than usable data.
 # The distance tool returns -1 when its server is down or a building is unknown.
 _FAILED_RESULTS = {"maps_distance_between": "-1"}
 # Marker that tells the model a truncated result is incomplete.
@@ -71,14 +71,14 @@ def _failure_notice(name: str) -> str:
             "buildings on the campus map. Do NOT describe the internal error."
         )
     return (
-        "This lookup failed. Tell the user which information you could not "
-        "retrieve and name an official CMU source for it. Do NOT describe the "
-        "internal error."
+        "This lookup failed, so its data is unavailable. Do NOT guess the missing "
+        "information. Tell the user which information you could not retrieve and "
+        "name an official CMU source for it. Do NOT describe the internal error."
     )
 
 
 async def _request_data(tool: BaseTool, call: ToolCall) -> str | None:
-    """Return the result of a tool, or None if the call fails."""
+    """Call a tool and return its result, or None on failure."""
     name = call["name"]
     try:
         async with asyncio.timeout(TOOL_TIMEOUT_SECONDS):
@@ -107,7 +107,10 @@ async def _request_data(tool: BaseTool, call: ToolCall) -> str | None:
 
 
 async def _get_data(tool: BaseTool | None, call: ToolCall) -> str | None:
-    """Return a recent or new result, or an older one if the call fails."""
+    """Return fresh cached data, a live result, or stale data after a failed lookup.
+
+    Return None if the lookup fails and no usable cached result exists.
+    """
     name, arguments = call["name"], call["args"]
     if tool is None:
         logger.warning("tool %s is not available", name)
@@ -142,14 +145,15 @@ async def _run_data_tool(tool: BaseTool | None, call: ToolCall) -> ToolOutcome:
 
 
 async def _run_memory_tool(tool: BaseTool, call: ToolCall) -> ToolOutcome:
-    """Run an internal memory tool and describe the change for the Surface."""
+    """Execute a memory tool and construct the corresponding Surface event."""
     name = call["name"]
     event: dict[str, Any] | None = None
     try:
         async with asyncio.timeout(TOOL_TIMEOUT_SECONDS):
             raw = await tool.ainvoke(call["args"])
     except Exception:
-        # Return a generic message, because exception text can include database connection details.
+        # Return a generic message.
+        # Exception text can include database connection details.
         logger.warning("memory tool %s failed", name, exc_info=True)
         text = "The memory operation failed; nothing was changed."
     else:
@@ -165,7 +169,7 @@ async def _run_memory_tool(tool: BaseTool, call: ToolCall) -> ToolOutcome:
             }
         else:
             text = str(raw)
-            # The forget tool starts its message with "Forgot" only when it removed something.
+            # The message starts with "Forgot" only if something was removed.
             if name == FORGET_TOOL and text.startswith("Forgot"):
                 event = {"op": "remove", "text": text}
     return ToolOutcome(
