@@ -421,11 +421,11 @@ def test_bus_tools_form_a_group_the_user_can_disable() -> None:
     assert_equal(
         tool_names(filter_tools(tools, ["CMUBus"])),
         ["maps_get_path"],
-        "the Surface label also disables the group",
+        "a label with a CMU prefix also disables the group",
     )
-    assert_equal(disabled_group_labels(["bus"]), ["CMU Bus"], "bus label")
+    assert_equal(disabled_group_labels(["bus"]), ["PRT Buses"], "bus label")
     assert_true(
-        "**CMU Bus**" in build_system_prompt(filter_tools(tools, ["bus"]), ["bus"]),
+        "**PRT Buses**" in build_system_prompt(filter_tools(tools, ["bus"]), ["bus"]),
         "prompt names the switched-off bus tools",
     )
 

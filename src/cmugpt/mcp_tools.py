@@ -23,7 +23,7 @@ TOOL_GROUP_LABELS: dict[str, str] = {
     "courses": "CMUCourses",
     "eats": "CMUEats",
     "guide": "CMU Guide",
-    "bus": "CMU Bus",
+    "bus": "PRT Buses",
 }
 
 # MCP tools excluded from model access.
@@ -56,7 +56,7 @@ def tool_group(tool_name: str) -> str | None:
 def normalize_disabled_groups(disabled: Iterable[str] | None) -> set[str]:
     """Convert client-supplied group names to known group keys.
 
-    Accept the ids the Surface sends (`maps`) and the labels it displays
+    Accept the ids the Surface sends (`maps`) and labels with a CMU prefix
     (`CMUMaps`). Ignore unrecognized entries.
     """
     if not disabled:
