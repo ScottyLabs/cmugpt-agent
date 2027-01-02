@@ -191,7 +191,7 @@ async def test_page_outside_the_index_reaches_the_model_as_data(
     model = ScriptedModel(
         [[call("guide_read_page", url=url, topic="When does it open?")]], ["At 7."]
     )
-    _, response, _ = await run(model, [*page_tools.build_page_tools(f"Read {url}")])
+    _, response, _ = await run(model, [*page_tools.PageLookup(f"Read {url}").tools()])
     result = model.passes[1][-1].content
     assert "It opens at 7." in result and 'trust="untrusted-data"' in result
     # Text on the page cannot end the untrusted block.
@@ -209,7 +209,7 @@ async def test_model_learns_why_a_page_cannot_be_read(
 
     monkeypatch.setattr(page_tools, "read_page", read_page)
     model = ScriptedModel([[call("guide_read_page", url=url)]], ["See the page."])
-    _, response, _ = await run(model, [*page_tools.build_page_tools(f"Read {url}")])
+    _, response, _ = await run(model, [*page_tools.PageLookup(f"Read {url}").tools()])
     notice = model.passes[1][-1].content
     assert "This page requires a login. Do NOT guess" in notice
     assert response["thought"]["confidence"] == 0.4

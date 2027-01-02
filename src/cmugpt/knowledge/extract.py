@@ -4,6 +4,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import date
 from html.parser import HTMLParser
+from itertools import pairwise
 from typing import NamedTuple
 from urllib.parse import urljoin
 
@@ -212,17 +213,31 @@ def parse_markdown(markdown: str) -> list[Section]:
     return sections
 
 
+def split_spans(text: str, max_chars: int) -> list[tuple[int, int]]:
+    """Split text at line breaks, and return the start and end of each part."""
+    breaks = [0]
+    line_start = 0
+    for line in text.split("\n"):
+        # A single line can be longer than a part.
+        for offset in range(0, max(len(line), 1), max_chars):
+            start = line_start + offset
+            end = min(start + max_chars, line_start + len(line))
+            if end - breaks[-1] + 1 > max_chars:
+                breaks.append(start)
+        line_start += len(line) + 1
+    spans: list[tuple[int, int]] = []
+    for start, end in pairwise([*breaks, len(text)]):
+        part = text[start:end]
+        # Leave out the space around each part.
+        start += len(part) - len(part.lstrip())
+        if length := len(part.strip()):
+            spans.append((start, start + length))
+    return spans
+
+
 def split_text(text: str, max_chars: int = PASSAGE_MAX_CHARS) -> list[str]:
     """Split text at line breaks into parts of limited length."""
-    parts = [""]
-    for line in text.split("\n"):
-        # A single line can be longer than a passage.
-        for start in range(0, max(len(line), 1), max_chars):
-            piece = line[start : start + max_chars]
-            if len(parts[-1]) + len(piece) + 1 > max_chars:
-                parts.append("")
-            parts[-1] += piece + "\n"
-    return [part.strip() for part in parts if part.strip()]
+    return [text[start:end] for start, end in split_spans(text, max_chars)]
 
 
 def to_passages(sections: list[Section]) -> list[Section]:

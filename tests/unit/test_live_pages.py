@@ -525,17 +525,95 @@ async def test_excerpt_is_shown_only_if_it_may_be_better(
     web.add(_PAGE, "<title>Massage</title><p>Massage costs $30.</p>")
     await _refresh_links(f"The shuttle leaves at 9. [More]({_PAGE})")
 
-    block, urls = await tool.find_passages("How much is a massage?")
+    block, urls = await tool.PageLookup("How much is a massage?").prefetch()
     assert "Massage costs $30." in block and _PAGE in urls
-    block, _ = await tool.find_passages("When does the shuttle leave?")
+    block, _ = await tool.PageLookup("When does the shuttle leave?").prefetch()
     assert "leaves at 9" in block and "other CMU pages" not in block
     # Common words do not count as a keyword match.
     vector = np.array([0.5, 1.0], np.float32)
     found = index.page_index()._contents.search(
-        "What is this?", vector, limit=4, min_score=0.3, linked_margin=0.05
+        "What is this?", vector, limit=4, min_score=0.3
     )
-    assert found.passages and not found.linked
-    assert "Massage costs $30." in await tool._search_pages("massage price")
+    assert found.passages and not any(match.is_close for match in found.linked)
+    assert "Massage costs $30." in await tool.PageLookup("").search("massage price")
+
+
+def _fill_index(
+    monkeypatch: pytest.MonkeyPatch,
+    listed: dict[str, float],
+    linked: dict[str, tuple[float, str]],
+) -> None:
+    """Index pages by name, with their similarity to every query."""
+
+    def vector(similarity: float) -> index._Vector:
+        return np.array([similarity, (1 - similarity**2) ** 0.5], np.float32)
+
+    async def embed(texts: list[str], _timeout: float) -> list[index._Vector]:
+        return [vector(1.0) for _ in texts]
+
+    def page(name: str, text: str) -> Passage:
+        url = f"https://www.cmu.edu/{name}"
+        return Passage(url, name, "", text, datetime.now(UTC))
+
+    monkeypatch.setattr(index, "_embed", embed)
+    passages = {page(name, f"About {name}."): score for name, score in listed.items()}
+    others = {page(name, text): score for name, (score, text) in linked.items()}
+    vectors = {p.key: vector(score) for p, score in (passages | others).items()}
+    index.page_index().replace(passages, vectors, others)
+
+
+def _long_page(*numbers: int) -> str:
+    """Return a page with 9 parts, of which the given ones mention parking."""
+    return "\n".join(
+        f"Part {n}. " + ("Parking permit. " if n in numbers else "") + "word " * 180
+        for n in range(9)
+    )
+
+
+async def test_source_that_matches_better_gets_more_room(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    listed = {"p1": 0.6, "p2": 0.55, "p3": 0.5, "p4": 0.45}
+    linked = {
+        "best": (0.7, _long_page(1, 4, 7, 8)),
+        "next": (0.65, _long_page(2, 3)),
+        "last": (0.64, "No other words."),
+    }
+    _fill_index(monkeypatch, listed, linked)
+    block, _ = await tool.PageLookup("parking permit").prefetch()
+    assert "About p1." in block and "About p2." not in block
+    # The best page has room for three parts, which keep their order on the page.
+    best, following, last = block.split("Page: ")[2:]
+    parts = [line.split(".")[0] for line in best.split("\n") if "Part " in line]
+    assert parts == ["Part 1", "Part 4", "Part 7"] and best.count("[...]") == 2
+    assert "Part 2." in following and "Part 3." not in following
+    assert "No other words." in last
+
+    _fill_index(monkeypatch, listed | {"p1": 0.72}, linked)
+    block, _ = await tool.PageLookup("parking permit").prefetch()
+    assert "About p3." in block and "About p4." not in block
+    assert block.count("Part ") == 2 and "/next" not in block
+
+    _fill_index(monkeypatch, {"p1": 0.9, "p2": 0.8}, {"far": (0.6, "No such words.")})
+    block, _ = await tool.PageLookup("parking permit").prefetch()
+    assert "About p2." in block and "/far" not in block
+
+
+async def test_later_search_returns_text_that_was_not_shown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    linked = {"best": (0.7, _long_page(0, 1, 2, 3, 4))}
+    _fill_index(monkeypatch, {"p1": 0.6, "p2": 0.5}, linked)
+    pages = tool.PageLookup("parking permit")
+    block, _ = await pages.prefetch()
+    assert "About p1." in block and "Part 2." in block and "Part 3." not in block
+    result = await pages.search("parking permit")
+    assert "About p2." in result and "About p1." not in result
+    assert "Part 3." in result and "Part 2." not in result
+    assert (await pages.search("parking permit")).startswith("No other text was found")
+
+    # Another answer to the same question has not seen any of the text.
+    assert (await tool.PageLookup("parking permit").prefetch())[0] == block
 
 
 async def test_keywords_find_a_detail_deep_in_a_page(
@@ -558,9 +636,9 @@ async def test_keywords_find_a_detail_deep_in_a_page(
         "Where is the printer in Porter Hall?", limit=1, min_score=0.3, timeout=1
     )
     [match] = result.linked
-    assert match.passage.url == "https://www.cmu.edu/printing"
-    assert "Room A7" in match.passage.text
-    assert len(match.passage.text) <= index._EXCERPT_CHARS
+    assert match.page.url == "https://www.cmu.edu/printing"
+    [_, excerpt], *_ = match.excerpts
+    assert "Room A7" in excerpt and len(excerpt) <= index._EXCERPT_CHARS
 
 
 def test_keyword_scores() -> None:

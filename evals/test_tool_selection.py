@@ -14,7 +14,7 @@ import pytest
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from cmugpt.graph import run_agent
-from cmugpt.knowledge import index
+from cmugpt.knowledge import PageLookup, index
 from cmugpt.llm import chat_model
 from cmugpt.maps.inference import SHOW_MAP_TOOL_NAME
 from cmugpt.mcp_tools import tool_group
@@ -125,9 +125,8 @@ async def _first_passes(questions: list[str]) -> list[FirstPass]:
 
     async def ask(question: str) -> FirstPass:
         async with limit:
-            context = await build_turn_context(
-                None, None, question, search_pages=plan.search_pages
-            )
+            pages = PageLookup(question) if plan.pages else None
+            context = await build_turn_context(None, None, question, pages=pages)
             reply = await model.ainvoke(
                 [
                     SystemMessage(content=prompt),

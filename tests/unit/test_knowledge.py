@@ -368,16 +368,15 @@ async def test_passages_reach_the_model_and_count_when_cited(
         await index.page_index().refresh()
         plan = await planning.plan_turn(UserInput(query=""), None)
         names = {tool.name for tool in plan.tools}
-        assert tool.SEARCH_PAGES_TOOL_NAME in names and plan.search_pages
+        assert tool.SEARCH_PAGES_TOOL_NAME in names and plan.pages
 
-        context = await planning.build_turn_context(
-            None, None, "gym", search_pages=True
-        )
+        pages = tool.PageLookup("gym")
+        context = await planning.build_turn_context(None, None, "gym", pages=pages)
         assert "The gym opens at 7." in context.text
         assert f"{campus.url}/gym" in context.page_urls
 
         off = await planning.plan_turn(UserInput(query=""), ["guide"])
-        assert not off.search_pages
+        assert off.pages is None
         assert tool.SEARCH_PAGES_TOOL_NAME not in {tool.name for tool in off.tools}
 
 
@@ -407,7 +406,7 @@ async def test_answer_continues_when_the_search_fails(campus: FakeCampus) -> Non
     passage = index.Passage("https://a.test", "A", "", "text", datetime.now(UTC))
     index.page_index().replace([passage], {passage.key: np.ones(1, np.float32)})
     # Nothing is listening on the port of the embeddings endpoint.
-    assert await tool.find_passages("gym") == ("", [])
+    assert await tool.PageLookup("gym").prefetch() == ("", [])
 
 
 def test_html_keeps_links_and_drops_menus() -> None:
@@ -486,6 +485,14 @@ async def test_a_date_question_finds_the_whole_calendar_once(
         [found] = await _find(pages, "which deadline is next")
     assert found.count("Deadline") == len(events)
     assert pages.page_text(f"{campus.url}/print") == found
+
+
+def test_text_is_split_at_line_breaks() -> None:
+    text = f"  First line.\nSecond line.\n\n{'x' * 45}\nLast"
+    parts = ["First line.", "Second line.", "x" * 20, "x" * 20, "xxxxx\nLast"]
+    assert extract.split_text(text, 20) == parts
+    assert [text[a:b] for a, b in extract.split_spans(text, 20)] == parts
+    assert extract.split_text(" \n ", 20) == []
 
 
 def test_repeated_lines_are_removed() -> None:

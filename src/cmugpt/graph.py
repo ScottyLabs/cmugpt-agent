@@ -371,7 +371,7 @@ def _build_context_node(plan: TurnPlan) -> _Node:
             plan.store,
             state["user_id"],
             state["query"],
-            search_pages=plan.search_pages,
+            pages=plan.pages,
         )
         return {
             "turn_context": context.text,

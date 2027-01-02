@@ -16,7 +16,7 @@ from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
 from langchain_core.tools import BaseTool
 from langgraph.store.base import BaseStore
 
-from .knowledge import build_page_tools, find_passages, page_index
+from .knowledge import PageLookup, page_index
 from .maps.tool import build_show_map_tool
 from .mcp_tools import (
     filter_tools,
@@ -52,8 +52,8 @@ class TurnPlan:
     store: BaseStore | None
     # Whether the MCP tools are available. False during an MCP outage.
     campus_data_available: bool
-    # Whether to retrieve CMU pages that match the user's message.
-    search_pages: bool = False
+    # Search of the CMU pages for this answer, or None if it is unavailable or off.
+    pages: PageLookup | None = None
 
 
 async def _open_store(user_id: str | None) -> BaseStore | None:
@@ -82,10 +82,11 @@ async def plan_turn(
     tools = filter_tools(published, disabled_tools)
     disabled = normalize_disabled_groups(disabled_tools)
     # The page index includes the guide, so it replaces the guide's MCP tools.
-    search_pages = page_index().ready and "guide" not in disabled
-    if search_pages:
+    pages = None
+    if page_index().ready and "guide" not in disabled:
+        pages = PageLookup(user_input.query)
         tools = [tool for tool in tools if tool_group(tool.name) != "guide"]
-        tools.extend(build_page_tools(user_input.query))
+        tools.extend(pages.tools())
     if "maps" not in disabled:
         tools.append(build_show_map_tool())
     if store is not None and user_input.user_id:
@@ -94,7 +95,7 @@ async def plan_turn(
         tools,
         store,
         campus_data_available=bool(published),
-        search_pages=search_pages,
+        pages=pages,
     )
 
 
@@ -157,7 +158,7 @@ async def build_turn_context(
     user_id: str | None,
     query: str,
     *,
-    search_pages: bool = False,
+    pages: PageLookup | None = None,
     now: datetime | None = None,
 ) -> TurnContext:
     """Collect the date, recalled facts, and matching CMU pages for a request.
@@ -165,9 +166,9 @@ async def build_turn_context(
     Keep them out of the system prompt so that it stays the same between requests
     and remains eligible for prompt caching.
     """
-    memory, (pages, page_urls) = await asyncio.gather(
+    memory, (page_text, page_urls) = await asyncio.gather(
         _recall(store, user_id, query),
-        find_passages(query) if search_pages else _no_passages(),
+        pages.prefetch() if pages else _no_passages(),
     )
     local = (now or datetime.now(_CAMPUS_TIME_ZONE)).astimezone(_CAMPUS_TIME_ZONE)
     date = (
@@ -175,7 +176,7 @@ async def build_turn_context(
         f"Current date and time in Pittsburgh: {local:%A, %B %-d, %Y, %-I:%M %p}."
     )
     return TurnContext(
-        text="\n\n".join(part for part in (date, memory, pages) if part),
-        data="\n\n".join(part for part in (date, pages) if part),
+        text="\n\n".join(part for part in (date, memory, page_text) if part),
+        data="\n\n".join(part for part in (date, page_text) if part),
         page_urls=page_urls,
     )

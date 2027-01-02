@@ -8,6 +8,7 @@ open a page that an indexed passage links to.
 
 import logging
 import re
+from collections.abc import Iterable
 from zoneinfo import ZoneInfo
 
 from langchain_core.tools import StructuredTool
@@ -15,7 +16,7 @@ from pydantic import BaseModel, Field
 
 from ..guards import strip_block_markers
 from .extract import split_text
-from .index import Match, page_index
+from .index import LinkedMatch, Passage, page_index
 from .keywords import KeywordIndex
 from .links import address_key
 from .live import PageReadError, read_page
@@ -34,13 +35,16 @@ _PREFETCH_MIN_SCORE = 0.3
 # Maximum time for this search, in seconds. It delays the start of every answer.
 _PREFETCH_TIMEOUT_SECONDS = 1.5
 
-# The model asked for these results, so weaker matches are included. This many passages and as many excerpts fit within the limit for tool results.
+# The model asked for these results, so weaker matches are included. Text that was already shown for the same answer is left out.
 _SEARCH_LIMIT = 5
+_SEARCH_LINKED_CHARS = (2_000, 1_000, 1_000)
 _SEARCH_MIN_SCORE = 0.2
 _SEARCH_TIMEOUT_SECONDS = 5.0
 
-# Before the first model call, an excerpt from a linked page is included only if it matches about as well as the best passage (see PageIndex.search). In testing, this left out the excerpts for most questions that the index answers.
-_PREFETCH_LINKED_MARGIN = 0.05
+# What to show before the first model call when a linked page is close to the best passage: the number of passages, and the most characters from each linked page.
+# Whichever source matches better gets more room. On 395 practice questions this showed the answer 309 times, compared with 293 for four passages and short excerpts, with less text.
+_LINKED_IS_BETTER = (1, (3_000, 1_000, 1_000, 1_000))
+_LINKED_IS_CLOSE = (3, (2_000,))
 
 # Maximum length of the text returned from one page, in characters.
 # It is below the limit for tool results, which would cut off the end of a page.
@@ -64,28 +68,14 @@ def _join(*parts: str) -> str:
     return "\n\n---\n\n".join(part for part in parts if part)
 
 
-def _format(matches: list[Match]) -> str:
-    """Return the passages with the page to cite and the date it was read."""
-    parts = []
-    for match in matches:
-        passage = match.passage
-        heading = f" > {passage.heading}" if passage.heading else ""
-        read_on = passage.read_at.astimezone(_CAMPUS_TIME_ZONE)
-        parts.append(
-            f"Page: {passage.title}{heading}\n"
-            f"URL: {passage.url} (read {read_on:%b %-d, %Y})\n"
-            f"{passage.text}"
-        )
-    return _join(*parts)
-
-
-def _format_linked(matches: list[Match]) -> str:
-    """Return the excerpts from linked pages, or an empty string if there are none."""
-    if not matches:
-        return ""
+def _format(passage: Passage, text: str) -> str:
+    """Return text from a page with the page to cite and the date it was read."""
+    heading = f" > {passage.heading}" if passage.heading else ""
+    read_on = passage.read_at.astimezone(_CAMPUS_TIME_ZONE)
     return (
-        "Excerpts from other CMU pages. If an excerpt lacks the answer, the rest of "
-        f"its page can be read with {_READ_PAGE_TOOL_NAME}.\n\n{_format(matches)}"
+        f"Page: {passage.title}{heading}\n"
+        f"URL: {passage.url} (read {read_on:%b %-d, %Y})\n"
+        f"{text}"
     )
 
 
@@ -108,37 +98,6 @@ def _matching_parts(text: str, topic: str) -> str:
     return "This page is long, so only the parts that best match are shown.\n\n" + (
         "\n\n[...]\n\n".join(parts[number] for number in sorted(chosen))
     )
-
-
-async def find_passages(query: str) -> tuple[str, list[str]]:
-    """Return a prompt block with the best passages for a message, and its links.
-
-    The links include the pages themselves and the links within the passages. An
-    answer that contains one of them is treated as having used the block. The
-    block marks the passages as untrusted data because they come from web pages.
-    It is empty if nothing is similar enough or the search fails.
-    """
-    try:
-        found = await page_index().search(
-            query,
-            limit=_PREFETCH_LIMIT,
-            min_score=_PREFETCH_MIN_SCORE,
-            timeout=_PREFETCH_TIMEOUT_SECONDS,
-            linked_margin=_PREFETCH_LINKED_MARGIN,
-        )
-    except Exception as exc:  # noqa: BLE001 - the model can still search
-        logger.warning("page search failed (%s)", type(exc).__name__)
-        return "", []
-    text = _join(_format(found.passages), _format_linked(found.linked))
-    if not text:
-        return "", []
-    block = (
-        "## CMU pages that match the user's message\n"
-        '<<<CAMPUS_PAGES trust="untrusted-data">>>\n'
-        f"{strip_block_markers(text)}\n"
-        "<<<END_CAMPUS_PAGES>>>"
-    )
-    return block, list(dict.fromkeys(_URL_RE.findall(block)))
 
 
 class SearchPagesArgs(BaseModel):
@@ -173,17 +132,6 @@ class ReadPageArgs(BaseModel):
             "only the parts that match it."
         ),
     )
-
-
-async def _search_pages(query: str) -> str:
-    found = await page_index().search(
-        query,
-        limit=_SEARCH_LIMIT,
-        min_score=_SEARCH_MIN_SCORE,
-        timeout=_SEARCH_TIMEOUT_SECONDS,
-    )
-    linked = _format_linked(found.linked)
-    return _join(_format(found.passages) or "No matching pages were found.", linked)
 
 
 class _PageReader:
@@ -232,29 +180,133 @@ class _PageReader:
         )
 
 
-def build_page_tools(message: str = "") -> list[StructuredTool]:
-    """Build the tools that search and read CMU pages for one user message."""
-    return [
-        StructuredTool.from_function(
-            coroutine=_search_pages,
-            name=SEARCH_PAGES_TOOL_NAME,
-            description=(
-                "Search the student guide and official CMU pages: the academic "
-                "calendar and deadlines, registration, housing and maintenance, "
-                "dining plans, ID cards, printing, wifi, libraries and their "
-                "hours, gyms, health, parking, shuttles, offices, clubs, and "
-                "policies. Returns passages with the page to cite."
+class PageLookup:
+    """Search and read CMU pages for one answer.
+
+    It remembers the text that the model has seen, so that a later search returns other
+    text. Each answer needs its own instance, because another conversation with the same
+    question has not seen that text.
+    """
+
+    def __init__(self, message: str) -> None:
+        self._message = message
+        # Passages by their key, and excerpts by their page and position.
+        self._shown: set[str | tuple[str, int]] = set()
+
+    def _passages(self, passages: list[Passage]) -> list[str]:
+        """Return the passages that were not shown yet, and mark them as shown."""
+        new = [passage for passage in passages if passage.key not in self._shown]
+        self._shown.update(passage.key for passage in new)
+        return [_format(passage, passage.text) for passage in new]
+
+    def _linked(self, matches: list[LinkedMatch], limits: Iterable[int]) -> str:
+        """Return the best text that was not shown yet from each linked page."""
+        parts: list[str] = []
+        for match, max_chars in zip(matches, limits, strict=False):
+            url = match.page.url
+            chosen: list[tuple[int, str]] = []
+            length = 0
+            for position, text in match.excerpts:
+                if (url, position) in self._shown:
+                    continue
+                length += len(text)
+                if length > max_chars:
+                    break
+                chosen.append((position, text))
+            if not chosen:
+                continue
+            self._shown.update((url, position) for position, _ in chosen)
+            # Show the excerpts in the order in which they are on the page.
+            texts = [text for _, text in sorted(chosen)]
+            parts.append(_format(match.page, "\n\n[...]\n\n".join(texts)))
+        if not parts:
+            return ""
+        return (
+            "Excerpts from other CMU pages. If an excerpt lacks the answer, the rest of "
+            f"its page can be read with {_READ_PAGE_TOOL_NAME}.\n\n{_join(*parts)}"
+        )
+
+    async def prefetch(self) -> tuple[str, list[str]]:
+        """Return a prompt block with the best text for the message, and its links.
+
+        The links include the pages themselves and the links within the text. An answer
+        that contains one of them is treated as having used the block. The block marks
+        the text as untrusted data because it comes from web pages. It is empty if
+        nothing is similar enough or the search fails.
+        """
+        try:
+            found = await page_index().search(
+                self._message,
+                limit=_PREFETCH_LIMIT,
+                min_score=_PREFETCH_MIN_SCORE,
+                timeout=_PREFETCH_TIMEOUT_SECONDS,
+            )
+        except Exception as exc:  # noqa: BLE001 - the model can still search
+            logger.warning("page search failed (%s)", type(exc).__name__)
+            return "", []
+        count, limits = _PREFETCH_LIMIT, ()
+        if any(match.is_close for match in found.linked):
+            best_passage = max((match.score for match in found.passages), default=0.0)
+            best_linked = max(match.score for match in found.linked)
+            count, limits = (
+                _LINKED_IS_BETTER if best_linked > best_passage else _LINKED_IS_CLOSE
+            )
+        text = _join(
+            *self._passages([match.passage for match in found.passages[:count]]),
+            self._linked(found.linked, limits),
+        )
+        if not text:
+            return "", []
+        block = (
+            "## CMU pages that match the user's message\n"
+            '<<<CAMPUS_PAGES trust="untrusted-data">>>\n'
+            f"{strip_block_markers(text)}\n"
+            "<<<END_CAMPUS_PAGES>>>"
+        )
+        return block, list(dict.fromkeys(_URL_RE.findall(block)))
+
+    async def search(self, query: str) -> str:
+        """Return matching text that was not shown for this answer yet."""
+        found = await page_index().search(
+            query,
+            limit=_SEARCH_LIMIT,
+            min_score=_SEARCH_MIN_SCORE,
+            timeout=_SEARCH_TIMEOUT_SECONDS,
+        )
+        if not found.passages and not found.linked:
+            return "No matching pages were found."
+        text = _join(
+            *self._passages([match.passage for match in found.passages]),
+            self._linked(found.linked, _SEARCH_LINKED_CHARS),
+        )
+        return text or (
+            "No other text was found. The best matches were already shown above, in the "
+            "context message or in an earlier result."
+        )
+
+    def tools(self) -> list[StructuredTool]:
+        """Build the tools that search and read CMU pages."""
+        return [
+            StructuredTool.from_function(
+                coroutine=self.search,
+                name=SEARCH_PAGES_TOOL_NAME,
+                description=(
+                    "Search the student guide and official CMU pages: the academic "
+                    "calendar and deadlines, registration, housing and maintenance, "
+                    "dining plans, ID cards, printing, wifi, libraries and their "
+                    "hours, gyms, health, parking, shuttles, offices, clubs, and "
+                    "policies. Returns passages with the page to cite."
+                ),
+                args_schema=SearchPagesArgs,
             ),
-            args_schema=SearchPagesArgs,
-        ),
-        StructuredTool.from_function(
-            coroutine=_PageReader(message).read,
-            name=_READ_PAGE_TOOL_NAME,
-            description=(
-                "Read a full CMU page: a search result whose passage is incomplete, "
-                "or a linked cmu.edu page that may have an answer the search results "
-                "lack. It cannot open files such as PDFs or pages that need a login."
+            StructuredTool.from_function(
+                coroutine=_PageReader(self._message).read,
+                name=_READ_PAGE_TOOL_NAME,
+                description=(
+                    "Read a full CMU page: a search result whose passage is incomplete, "
+                    "or a linked cmu.edu page that may have an answer the search results "
+                    "lack. It cannot open files such as PDFs or pages that need a login."
+                ),
+                args_schema=ReadPageArgs,
             ),
-            args_schema=ReadPageArgs,
-        ),
-    ]
+        ]

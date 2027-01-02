@@ -7,13 +7,12 @@ retrieval and the model-callable tools. pages.json lists the official pages.
 
 from .index import page_index, start_indexing, stop_indexing
 from .live import PageReadError
-from .tool import SEARCH_PAGES_TOOL_NAME, build_page_tools, find_passages
+from .tool import SEARCH_PAGES_TOOL_NAME, PageLookup
 
 __all__ = [
+    "PageLookup",
     "PageReadError",
     "SEARCH_PAGES_TOOL_NAME",
-    "build_page_tools",
-    "find_passages",
     "page_index",
     "start_indexing",
     "stop_indexing",

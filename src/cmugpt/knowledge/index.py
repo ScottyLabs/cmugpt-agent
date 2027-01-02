@@ -24,12 +24,13 @@ import hashlib
 import heapq
 import json
 import logging
-import math
 import re
+from array import array
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from itertools import accumulate, chain
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -48,7 +49,7 @@ from .extract import (
     parse_calendar,
     parse_html,
     parse_markdown,
-    split_text,
+    split_spans,
     to_passages,
 )
 from .keywords import KeywordIndex
@@ -106,6 +107,8 @@ _DESCRIPTION_TEXT_CHARS = 500
 # Results that each ranking contributes to the combined one, and the constant that limits how much the first places count. 60 is the usual value.
 _COMBINED_CANDIDATES = 60
 _RANK_OFFSET = 60
+# A linked page is close to the best passage if its similarity is at most this much lower, or if its keyword score is at least as high. In testing, no linked page was close for most questions that the listed pages answer.
+_CLOSE_MARGIN = 0.05
 
 _LINK_RE = re.compile(r"\[([^\[\]]*)\]\((https?://[^)\s\[]+)\)")
 
@@ -146,11 +149,23 @@ class Match:
 
 
 @dataclass(frozen=True)
+class LinkedMatch:
+    """A linked page with its similarity to a query."""
+
+    page: Passage
+    score: float
+    # Whether the page matches about as well as the best passage.
+    is_close: bool
+    # The parts of the page, from the best match to the worst, as (position, text).
+    excerpts: list[tuple[int, str]]
+
+
+@dataclass(frozen=True)
 class SearchResult:
     """The best passages, and the best excerpts from linked pages."""
 
     passages: list[Match]
-    linked: list[Match]
+    linked: list[LinkedMatch]
 
 
 @dataclass(frozen=True)
@@ -398,16 +413,25 @@ class _Contents:
             key: self._matrix[row] for row, key in enumerate(keys)
         }
 
-        # Each excerpt with the position of its page in `linked`.
-        self._excerpts = [
-            (number, excerpt)
-            for number, page in enumerate(self.linked)
-            for excerpt in split_text(page.text, _EXCERPT_CHARS)
-        ]
+        # Where the excerpts of each linked page start and end in its text. Their text is not stored again, because it takes as much memory as the pages.
+        self._spans = [split_spans(page.text, _EXCERPT_CHARS) for page in self.linked]
+        # The page of each excerpt, and the first excerpt of each page.
+        self._excerpt_pages = array(
+            "I", (n for n, spans in enumerate(self._spans) for _ in spans)
+        )
+        self._first_excerpts = array(
+            "I", accumulate((len(spans) for spans in self._spans), initial=0)
+        )
         # Passages and excerpts share an index, so that their scores are comparable.
         self._keywords = KeywordIndex(
-            [f"{p.title}\n{p.heading}\n{p.topic or p.text}" for p in self.passages]
-            + [f"{self.linked[n].title}\n{text}" for n, text in self._excerpts]
+            chain(
+                (f"{p.title}\n{p.heading}\n{p.topic or p.text}" for p in self.passages),
+                (
+                    f"{page.title}\n{page.text[start:end]}"
+                    for page, spans in zip(self.linked, self._spans, strict=True)
+                    for start, end in spans
+                ),
+            )
         )
         self.link_keys = {
             address_key(url)
@@ -422,19 +446,20 @@ class _Contents:
         *,
         limit: int,
         min_score: float,
-        linked_margin: float | None,
     ) -> SearchResult:
         """Search by the words and the embedding of a query."""
         passage_words: dict[int, float] = {}
-        # The best excerpt of each linked page, as (score, excerpt).
-        page_words: dict[int, tuple[float, str]] = {}
+        # The score of each excerpt, and of the best excerpt of each linked page.
+        excerpt_words: dict[int, float] = {}
+        page_words: dict[int, float] = {}
         for position, score in self._keywords.scores(query).items():
             if position < len(self.passages):
                 passage_words[position] = score
                 continue
-            number, excerpt = self._excerpts[position - len(self.passages)]
-            if score > page_words.get(number, (0.0, ""))[0]:
-                page_words[number] = score, excerpt
+            excerpt = position - len(self.passages)
+            excerpt_words[excerpt] = score
+            number = self._excerpt_pages[excerpt]
+            page_words[number] = max(score, page_words.get(number, 0.0))
 
         similarity = np.asarray(self._matrix @ target, np.float32)
         passage_similarity = similarity[: len(self.passages)]
@@ -455,25 +480,33 @@ class _Contents:
             if len(matches) == limit:
                 break
 
-        # The scores that a linked page has to reach.
-        enough_similarity, enough_words = min_score, math.inf
-        if linked_margin is not None:
-            enough_similarity = float(passage_similarity.max()) - linked_margin
-            enough_words = max(passage_words.values(), default=0.0)
-        linked: list[Match] = []
-        ranking = _combine(
-            _most_similar(linked_similarity),
-            _best({number: score for number, (score, _) in page_words.items()}),
-        )
+        # A linked page is close to the best passage if it reaches one of these scores.
+        close_similarity = float(passage_similarity.max(initial=0.0)) - _CLOSE_MARGIN
+        close_words = max(passage_words.values(), default=0.0)
+        linked: list[LinkedMatch] = []
+        ranking = _combine(_most_similar(linked_similarity), _best(page_words))
         for number in ranking[:limit]:
-            page = self.linked[number]
             score = float(linked_similarity[number])
-            words, excerpt = page_words.get(number, (0.0, page.text[:_EXCERPT_CHARS]))
-            if score >= min_score and (
-                score >= enough_similarity or words >= enough_words > 0
-            ):
-                linked.append(Match(replace(page, text=excerpt), score))
+            if score < min_score:
+                continue
+            words = page_words.get(number, 0.0)
+            is_close = score >= close_similarity or words >= close_words > 0
+            excerpts = self._excerpts_of(number, excerpt_words)
+            linked.append(LinkedMatch(self.linked[number], score, is_close, excerpts))
         return SearchResult(matches, linked)
+
+    def _excerpts_of(
+        self, number: int, words: dict[int, float]
+    ) -> list[tuple[int, str]]:
+        """Return the excerpts of a page that share a word with the query, best first.
+
+        If no excerpt does, return the start of the page.
+        """
+        text, spans = self.linked[number].text, self._spans[number]
+        first = self._first_excerpts[number]
+        scores = {n: words.get(first + n, 0.0) for n in range(len(spans))}
+        order = sorted(filter(scores.get, scores), key=lambda n: -scores[n])
+        return [(n, text[slice(*spans[n])]) for n in order or range(len(spans[:1]))]
 
 
 def _best(scores: dict[int, float]) -> list[int]:
@@ -555,14 +588,11 @@ class PageIndex:
         limit: int,
         min_score: float,
         timeout: float,
-        linked_margin: float | None = None,
     ) -> SearchResult:
         """Return the passages and the linked pages that best match a query.
 
-        Every result has at least the similarity `min_score`. With `linked_margin`, a
-        linked page must also match about as well as the best passage: its similarity
-        may be lower by the margin, or its keyword score must be at least as high.
-        Passages with the same text and different topics count once.
+        Every result has at least the similarity `min_score`. Passages with the same
+        text and different topics count once.
         """
         if not self.ready:
             return SearchResult([], [])
@@ -573,7 +603,6 @@ class PageIndex:
             target,
             limit=limit,
             min_score=min_score,
-            linked_margin=linked_margin,
         )
 
     def page_text(self, url: str) -> str:
