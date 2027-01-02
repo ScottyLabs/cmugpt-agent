@@ -50,7 +50,7 @@ _HEADING_TAGS = frozenset(("h1", "h2", "h3", "h4"))
 PASSAGE_MAX_CHARS = 1_500
 # Shorter sections are joined with the next one.
 _PASSAGE_MIN_CHARS = 300
-# Longer links are left out. Filtering thousands of them would block other requests.
+# Longer URLs are ignored. Filtering many of them would block the event loop.
 _MAX_LINK_CHARS = 2_000
 
 
@@ -70,7 +70,7 @@ class ParsedPage(NamedTuple):
 
     title: str
     sections: list[Section]
-    # Addresses of all links, including those in menus, whose text is left out.
+    # URLs extracted from the page, including links in excluded navigation elements.
     links: list[str]
 
 
@@ -81,7 +81,7 @@ class _PageParser(HTMLParser):
     url: str
     title_parts: list[str] = field(default_factory=list)
     sections: list[Section] = field(default_factory=lambda: [Section("", "")])
-    # A dictionary keeps the order of the links and drops repeated ones.
+    # Preserve link order while removing duplicates.
     links: dict[str, None] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -93,7 +93,7 @@ class _PageParser(HTMLParser):
         self._link = ""
         self._heading = False
         self._in_title = False
-        # Text that was not added to the section yet. Adding each piece on its own would take quadratic time.
+        # Text to add to the current section. Joining the pieces once avoids quadratic string concatenation.
         self._pieces: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
@@ -153,7 +153,7 @@ class _PageParser(HTMLParser):
         self.sections.append(Section(self.sections[-1].heading, ""))
 
     def _target(self, href: str | None) -> str:
-        """Return the full address of a link to another page, or an empty string."""
+        """Return the absolute URL of a link to another page, or an empty string."""
         # A link within the same page adds nothing to its text.
         if not href or href.startswith("#"):
             return ""
@@ -176,7 +176,7 @@ class _PageParser(HTMLParser):
         self._pieces.append(text)
 
     def _end_text(self) -> None:
-        """Add the collected text to the heading or the text of the section."""
+        """Move the collected text to the heading or the body of the section."""
         text = "".join(self._pieces)
         self._pieces.clear()
         if self._heading:
@@ -185,7 +185,7 @@ class _PageParser(HTMLParser):
             self.sections[-1].text += text
 
     def close(self) -> None:
-        """Finish parsing, and add the text that is left."""
+        """Finish parsing, and add any remaining text."""
         super().close()
         self._end_text()
 
@@ -195,7 +195,7 @@ def _tidy(text: str) -> str:
     # Shorten runs of whitespace first, and keep their line breaks.
     # The patterns below take quadratic time or worse on long runs.
     text = re.sub(r"\s+", lambda m: " " if m[0].splitlines() == [m[0]] else "\n", text)
-    # Links around images have no text. An address ends at the next bracket, because broken markup would otherwise take quadratic time.
+    # Remove links without text, such as those around images. Ending each URL at the next bracket avoids quadratic matching on malformed markup.
     text = re.sub(r"\[\s*\]\([^)\s\[]*\)", "", text)
     text = re.sub(
         r"\[\s*([^\[\]]*?)\s*\]\(", lambda m: f"[{' '.join(m[1].split())}](", text
@@ -234,11 +234,13 @@ def parse_markdown(markdown: str) -> list[Section]:
 
 
 def split_spans(text: str, max_chars: int) -> list[tuple[int, int]]:
-    """Split text at line breaks, and return the start and end of each part."""
+    """Return character offsets for length-limited text chunks.
+
+    Chunks end at line breaks. Only a line that exceeds the limit is split.
+    """
     breaks = [0]
     line_start = 0
     for line in text.split("\n"):
-        # A single line can be longer than a part.
         for offset in range(0, max(len(line), 1), max_chars):
             start = line_start + offset
             end = min(start + max_chars, line_start + len(line))
@@ -248,7 +250,7 @@ def split_spans(text: str, max_chars: int) -> list[tuple[int, int]]:
     spans: list[tuple[int, int]] = []
     for start, end in pairwise([*breaks, len(text)]):
         part = text[start:end]
-        # Leave out the space around each part.
+        # Exclude surrounding whitespace from the chunk.
         start += len(part) - len(part.lstrip())
         if length := len(part.strip()):
             spans.append((start, start + length))
@@ -256,7 +258,7 @@ def split_spans(text: str, max_chars: int) -> list[tuple[int, int]]:
 
 
 def split_text(text: str, max_chars: int = PASSAGE_MAX_CHARS) -> list[str]:
-    """Split text at line breaks into parts of limited length."""
+    """Split text at line breaks into length-limited chunks."""
     return [text[start:end] for start, end in split_spans(text, max_chars)]
 
 

@@ -306,7 +306,7 @@ async def _setup_postgres_store(store: Any, db_url: str) -> None:
                 "cost_usd double precision NOT NULL, "
                 "PRIMARY KEY (day, user_id))"
             )
-            # Campus page passages, descriptions of linked pages, and their embeddings (see knowledge/index.py).
+            # Passages, linked pages, and their embeddings (see knowledge/index.py).
             for table in ("campus_passages", "campus_linked_pages"):
                 await conn.execute(
                     f"CREATE TABLE IF NOT EXISTS agent_memory.{table} ("
@@ -315,7 +315,7 @@ async def _setup_postgres_store(store: Any, db_url: str) -> None:
                     "read_at timestamptz NOT NULL, topic text NOT NULL, "
                     "embedding real[] NOT NULL)"
                 )
-            # The time at which the linked pages were last read completely.
+            # Completion time of the last full crawl of linked pages.
             await conn.execute(
                 "CREATE TABLE IF NOT EXISTS agent_memory.campus_crawl ("
                 "finished_at timestamptz NOT NULL)"

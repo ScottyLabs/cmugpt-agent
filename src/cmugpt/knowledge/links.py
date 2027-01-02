@@ -1,8 +1,10 @@
-"""Find CMU pages that are not listed in pages.json.
+"""Crawl CMU pages that are not listed in pages.json.
 
-They are the pages that are one or two links away from the indexed pages, and pages of
-the departments in departments.json and the student offices in offices.json. These
-sites have thousands of pages, so each has its own limit and cannot push out the others.
+The general crawl follows links up to two levels from the listed pages. The department
+websites in departments.json and the student office websites in offices.json are crawled
+more deeply. They have thousands of pages, so each has its own page limit and cannot use
+up the budget of the others. A final pass adds more distant pages from the sections that
+the listed pages cover well.
 """
 
 import asyncio
@@ -21,49 +23,50 @@ from .live import USER_AGENT, LivePage, PageReadError, read_page
 logger = logging.getLogger(__name__)
 
 _LINK_DEPTH = 2
-# Maximum number of addresses to fetch, not counting those found on slow sites. CMU pages link to thousands more, so the ones that are most likely to help students are read first.
+# Maximum number of URLs to fetch in the general crawl. CMU pages link to thousands more, so the URLs most likely to help students come first. URLs discovered on hosts with a crawl delay are limited by time instead.
 _MAX_LINKED_PAGES = 2_700
-# Maximum number of pages to add that are further away, in sections for students.
+# Maximum number of more distant URLs to fetch in the final pass.
 _MAX_OTHER_PAGES = 500
 _MAX_CONCURRENT_FETCHES = 4
-# Maximum number of sites at each level. The pages link to about 200.
+# Maximum number of hosts at each crawl level. CMU pages link to about 200.
 _MAX_SITES = 500
-# Some sites ask for a delay between requests. At each level, only as many of their pages are read as fit in this time.
+# Maximum time to spend on the crawl delays of one host at each level, in seconds.
+# It limits the number of pages fetched from that host.
 _MAX_SITE_DELAY_SECONDS = 600
 
 _CMU_HOST_RE = re.compile(r"(?:[a-z0-9-]{1,63}\.)*cmu\.edu")
-# Files and sign-in pages cannot be read, and staging pages are drafts. Anyone with an account can publish a personal page, so the index does not include them.
+# URLs to exclude. Sign-in pages and files cannot be read, and staging pages are drafts.
+# Personal pages are excluded because anyone with a CMU account can publish one.
 _UNSUITABLE_RE = re.compile(
     r"//(?:login|cms-staging\.andrew)\.cmu\.edu|"
     r"/(?:~|%7e)|andrew\.cmu\.edu/(?:user|afs)/|"
     r"\.(?:pdf|docx?|xlsx?|pptx?|zip|ics|mp4|png|jpe?g|gif)(?:\?|$)",
     re.IGNORECASE,
 )
-# Parts of a path that mark news, staff directories, and pages for employees, alumni,
-# or donors. In a sample of 1,800 linked pages, 6% of these pages were for students,
-# compared with 63% of the others.
+# URL path segments for news, staff directories, and pages for employees, alumni, or donors. In a sample of 1,800 linked pages, 6% of the pages with such a segment were relevant to students, compared with 63% of the others.
 _NOT_FOR_STUDENTS_RE = re.compile(
-    # The lookahead keeps the time linear for a part that repeats "news" many times.
+    # The lookahead keeps matching linear for a segment that repeats "news" many times.
     r"/(?:(?=[a-z-]*news)[a-z-]*+|friday-email|stories|archives?|people|directory|bios?|media|press|"
-    # The staff page of an office says whom students can contact.
+    # Staff pages under /about/ and /contact/ tell students whom to contact.
     r"[a-z-]*faculty|(?<!/about/)(?<!/contact/)[a-z-]*staff|hr|finance|procurement[a-z]*|leadership|"
     r"alumni|engage|giving|donors?|employers?|vendors?|brand|marketing[a-z-]*)"
     r"(?:[/.]|$)",
     re.IGNORECASE,
 )
-# The home pages of CMU's schools and departments, from its A-Z index.
-# The addresses of a department's pages start with the address of its home page.
+# Homepages of CMU's schools and departments, from the university's A-Z index.
+# Every page below a homepage URL belongs to that department.
 _DEPARTMENTS: dict[str, list[str]] = json.loads(
     Path(__file__).with_name("departments.json").read_text(encoding="utf-8")
 )
-# Student offices from the same index of which pages.json has less than 5% of the pages, so that they would be read last. They work like departments.
+# Homepages of student offices, from the same A-Z index. pages.json lists less than 5% of their pages, so the general crawl would reach them last. Crawling them like departments gives each office its own page limit.
 _OFFICES: list[str] = json.loads(
     Path(__file__).with_name("offices.json").read_text(encoding="utf-8")
 )
-# Maximum number of pages from one department or office, and how many links deep to look.
+# Maximum number of pages from one department or office, and the number of crawl levels,
+# including the homepage.
 _MAX_DEPARTMENT_PAGES = 80
 _DEPARTMENT_DEPTH = 4
-# Words in the addresses of pages about studying at a department. They are read first.
+# Words in the URL paths of program and student service pages. A department's crawl fetches these pages first.
 _PROGRAM_RE = re.compile(
     r"academic|education|"
     r"major|minor|undergrad|graduate|master|ph-?d|doctor|program|degree|curricul|"
@@ -71,16 +74,17 @@ _PROGRAM_RE = re.compile(
     r"polic|handbook|facilit|contact|faq|student|concentration|certificate|thesis",
     re.IGNORECASE,
 )
-# A course number in an address. Bark has a tool that looks up single courses, so their pages are not read first.
+# A course number in a URL. Pages about single courses have a lower priority, because
+# Bark has a separate tool for course lookups.
 _COURSE_NUMBER_RE = re.compile(r"(?<!\d)\d{2}-?\d{3}(?!\d)")
-# Parts of a path that mark events and people on the site of a department.
+# URL path segments for events, profiles, and archives on department websites.
 _NOT_ABOUT_STUDYING_RE = re.compile(
     r"/(?:(?:[a-z]+-)?events?|blog|works|spotlights?|profiles?|our-people|persons?|"
     r"team|filter|fellows-and-alumni|success-stories|case-studies|magazine|"
     r"20[0-2]\d)(?:[/.-]|$)",
     re.IGNORECASE,
 )
-# Parts of a path that mark research, unless they follow a part for students, as in "undergraduate/research-opportunities".
+# URL path segments for research and related pages. They do not exclude a page in a section for students, such as "undergraduate/research-opportunities".
 _RESEARCH_RE = re.compile(
     r"/(?:research|labs?|publications?|projects?|awards?|seminars?|calendar|jobs)"
     r"(?:[/.-]|$)",
@@ -90,16 +94,15 @@ _FOR_STUDENTS_RE = re.compile(
     r"student|undergrad|graduate|academic|education|course|admission|funding",
     re.IGNORECASE,
 )
-# Sections of the website in which the index has at least this share of the pages are read first. In the same sample, 70% of their pages were for students, compared with
-# 40% in other sections.
+# The general crawl starts with sections where at least this share of the known pages is listed. In the same sample, 70% of the pages in these sections were relevant to students, compared with 40% in other sections.
 _MIN_INDEXED_SHARE = 0.05
 
 
 def address_key(url: str) -> str:
-    """Return a form of an address that ignores differences with no effect.
+    """Normalize a URL for comparison and deduplication.
 
-    These are the scheme, `www.`, the fragment, `index.html`, `index.php`, a final
-    slash, and whether spaces are encoded.
+    Remove the scheme, `www.`, the fragment, `index.html`, `index.php`, and a trailing
+    slash, and decode `%20`.
     """
     address = url.strip().split("#")[0].replace("%20", " ")
     address = re.sub(r"^https?://(www\.)?", "", address, flags=re.IGNORECASE)
@@ -108,17 +111,17 @@ def address_key(url: str) -> str:
 
 
 def _site(url: str) -> str:
-    """Return the host of an address."""
+    """Return the host of a URL."""
     return urlsplit(url).netloc.lower()
 
 
 def _site_section(key: str) -> str:
-    """Return the part of the CMU website that an address belongs to."""
+    """Return the host and the first path segment of a normalized URL."""
     return "/".join(key.split("?")[0].split("/")[:2])
 
 
 def _department_of(url: str, departments: Iterable[str]) -> str | None:
-    """Return the department that an address belongs to, by its key."""
+    """Return the key of the most specific department that contains a URL."""
     key = address_key(url).split("?")[0]
     while key:
         if key in departments:
@@ -128,7 +131,10 @@ def _department_of(url: str, departments: Iterable[str]) -> str | None:
 
 
 def _path_within_site(url: str, sites: Iterable[str]) -> str:
-    """Return the path of an address after the address of its department or office."""
+    """Return the URL path below the homepage of its department or office.
+
+    Return the whole path if the URL belongs to neither.
+    """
     site = _department_of(url, sites)
     if site is None:
         return urlsplit(url).path
@@ -136,7 +142,7 @@ def _path_within_site(url: str, sites: Iterable[str]) -> str:
 
 
 def _is_about_studying(url: str) -> bool:
-    """Return whether the address of a department's page names a program or a service."""
+    """Return whether a URL path suggests a program or student service page."""
     path = urlsplit(url).path
     return bool(_PROGRAM_RE.search(path)) and not (
         _COURSE_NUMBER_RE.search(path) or _mentions_research(url)
@@ -144,18 +150,18 @@ def _is_about_studying(url: str) -> bool:
 
 
 def _path_length(url: str) -> tuple[bool, int]:
-    """Return how deep a page is in its site. Filtered and later lists come last."""
+    """Return a sort key that puts shallow pages first and query URLs last."""
     path, _, query = address_key(url).partition("?")
     return bool(query), path.count("/")
 
 
 def _mentions_research(url: str) -> bool:
-    """Return whether an address has a part that marks research or awards."""
+    """Return whether a URL path has a segment for research or awards."""
     return bool(_RESEARCH_RE.search(urlsplit(url).path))
 
 
 def _is_about_research(path: str) -> bool:
-    """Return whether a path leads to research that is not presented to students."""
+    """Return whether a path is for research outside a section for students."""
     found = _RESEARCH_RE.search(path)
     return bool(found) and not _FOR_STUDENTS_RE.search(path[: found.start()])
 
@@ -163,10 +169,10 @@ def _is_about_research(path: str) -> bool:
 def _new_pages(
     links: Iterable[str], known: set[str], sites: Iterable[str] = ()
 ) -> list[str]:
-    """Return the links to unknown CMU pages for students, and mark them as known.
+    """Return new CMU URLs that may help students, and add them to `known`.
 
-    `sites` are the keys of departments and offices. Their own address may contain a
-    word that is skipped elsewhere, such as "bio" for Biological Sciences.
+    `sites` are the keys of departments and offices. Their homepage URL may contain a
+    word that is excluded elsewhere, such as "bio" for Biological Sciences.
     """
     pages: list[str] = []
     for link in links:
@@ -186,9 +192,9 @@ def _new_pages(
 
 
 async def _crawling_rules(host: str) -> tuple[RobotFileParser, float]:
-    """Return the rules that a site sets for crawlers, and its delay in seconds.
+    """Load the `robots.txt` rules of a host and its crawl delay in seconds.
 
-    A site without rules can be read. A site with malformed rules is skipped.
+    If the file cannot be fetched, allow all pages. If it is malformed, allow none.
     """
     rules = RobotFileParser()
     try:
@@ -198,19 +204,22 @@ async def _crawling_rules(host: str) -> tuple[RobotFileParser, float]:
     except PageReadError:
         rules.parse([])
     except Exception as exc:  # noqa: BLE001 - the rules can contain anything
-        logger.warning("cannot read the rules of %s (%s)", host, type(exc).__name__)
+        logger.warning("cannot parse robots.txt of %s (%s)", host, type(exc).__name__)
         rules = RobotFileParser()
         rules.parse(["User-agent: *", "Disallow: /"])
     return rules, 0.0
 
 
 async def _wait(seconds: float) -> None:
-    """Wait between requests to a site that asks for it."""
+    """Wait between requests to a host with a crawl delay."""
     await asyncio.sleep(seconds)
 
 
 async def _allowed_pages(urls: list[str]) -> tuple[list[str], dict[str, float]]:
-    """Return the addresses that may be read, and the delay that each site asks for."""
+    """Filter URLs against `robots.txt`, and return the crawl delay of each slow host.
+
+    A slow host keeps only as many URLs as its delay allows at one crawl level.
+    """
     limit = asyncio.Semaphore(_MAX_CONCURRENT_FETCHES)
 
     async def read_rules(host: str) -> tuple[RobotFileParser, float]:
@@ -235,7 +244,10 @@ async def _allowed_pages(urls: list[str]) -> tuple[list[str], dict[str, float]]:
 
 
 async def _read_pages(urls: list[str], delays: dict[str, float]) -> dict[str, LivePage]:
-    """Fetch the pages that the model could open, by address."""
+    """Fetch pages concurrently, and return the readable ones by requested URL.
+
+    Each host in `delays` is fetched sequentially, with its delay between requests.
+    """
     limit = asyncio.Semaphore(_MAX_CONCURRENT_FETCHES)
     pages: dict[str, LivePage] = {}
 
@@ -258,25 +270,28 @@ async def _read_pages(urls: list[str], delays: dict[str, float]) -> dict[str, Li
         *(read_slowly(host) for host in delays),
         *(read(url) for url in urls if _site(url) not in delays),
     )
-    # Keep the order of the addresses, which decides between pages that are the same.
+    # Preserve the order of the URLs, which determines which duplicate page is kept.
     return {url: pages[url] for url in urls if url in pages}
 
 
 class _Departments:
-    """Choose the pages to read from each department and office, within a limit."""
+    """Schedule the pages of each department and office within its page limit."""
 
     def __init__(self) -> None:
-        # Home pages by their key, which every page of the department starts with.
+        # Homepage URLs by key. The keys of a department's pages start with its key.
         self._offices = {address_key(url): url for url in _OFFICES}
         self.home_pages = self._offices | {
             address_key(url): url for school in _DEPARTMENTS.values() for url in school
         }
-        # Links that have not been read yet, and the number of pages read so far.
+        # URLs waiting to be fetched, and the number of pages fetched so far.
         self._waiting: dict[str, list[str]] = {name: [] for name in self.home_pages}
         self._read: Counter[str] = Counter()
 
     def set_aside(self, urls: Iterable[str]) -> list[str]:
-        """Keep the pages of departments for later, and return the other addresses."""
+        """Queue the URLs of departments and offices, and return the others.
+
+        Drop a department's pages about events, people, and general research.
+        """
         others: list[str] = []
         for url in urls:
             name = _department_of(url, self.home_pages)
@@ -290,7 +305,7 @@ class _Departments:
         return others
 
     def next_pages(self, names: Iterable[str], depth: int) -> list[str]:
-        """Return the pages to read next from the given departments."""
+        """Return the URLs to fetch from the given departments at this level."""
         chosen: list[str] = []
         for name in names:
             waiting = self._waiting[name]
@@ -299,9 +314,9 @@ class _Departments:
                 for url in waiting
                 if address_key(url) in self.home_pages or _is_about_studying(url)
             ]
-            # Pages closer to the home page are more general, so they come first.
+            # Pages closer to the homepage are more general, so they come first.
             pages.sort(key=_path_length)
-            # Other pages use only the room that is left at the end, research last.
+            # At the last level, use the remaining crawl budget for lower-priority pages, with research pages last.
             if depth == _DEPARTMENT_DEPTH - 1:
                 others = [url for url in waiting if url not in pages]
                 others.sort(
@@ -314,39 +329,40 @@ class _Departments:
         return chosen
 
     def count(self, urls: Iterable[str]) -> None:
-        """Count the pages that were read. Broken links do not use up the limit."""
+        """Count fetched pages toward the limits. Broken links do not count."""
         names = (_department_of(url, self.home_pages) for url in urls)
         self._read.update(name for name in names if name)
 
 
 class _Crawl:
-    """Read the pages that the indexed pages lead to, in stages.
+    """Crawl linked pages in stages.
 
-    Sites that ask for a delay between requests are read at the same time as the
-    others, because most of that time is spent waiting.
+    Slow hosts, which set a crawl delay in `robots.txt`, are crawled at the same time as
+    the others, because most of that time is spent waiting.
     """
 
     def __init__(self, indexed: Iterable[str], links: Iterable[str]) -> None:
         self._links = links
         self._known = {address_key(url) for url in indexed}
         self._indexed_pages = Counter(_site_section(key) for key in self._known)
-        # Several addresses can redirect to the same page, which may be an indexed one.
+        # Final URLs of the fetched pages. Several URLs can redirect to the same page,
+        # which may be a listed one.
         self._read = set(self._known)
         self._departments = _Departments()
-        # Pages outside the departments that are further away than the other pages.
+        # URLs beyond the crawl depth that belong to no department or office.
         self._others: list[str] = []
         self._delays: dict[str, float] = {}
-        # The pages on sites with a delay that each level of the other sites leads to.
+        # URLs on slow hosts that each level of the general crawl has found.
         loop = asyncio.get_running_loop()
         self._slow: list[asyncio.Future[list[str]]] = [
             loop.create_future() for _ in range(_LINK_DEPTH)
         ]
 
     def _unread(self, pages: dict[str, LivePage]) -> dict[str, LivePage]:
-        """Return the pages that no other address has led to."""
+        """Deduplicate fetched pages by their final URL."""
         new: dict[str, LivePage] = {}
         for url, page in pages.items():
-            # A suitable address can redirect to an unsuitable one.
+            # An allowed URL can redirect to an excluded one.
             if address_key(page.url) not in self._read and not (
                 _UNSUITABLE_RE.search(page.url)
             ):
@@ -355,16 +371,16 @@ class _Crawl:
         return new
 
     def _follow(self, links: Iterable[str]) -> list[str]:
-        """Return the new addresses, without those that belong to a department."""
+        """Queue new department and office URLs, and return the other new URLs."""
         sites = self._departments.home_pages
         return self._departments.set_aside(_new_pages(links, self._known, sites))
 
     def _most_indexed_first(
         self, urls: list[str], *, skip_others: bool = False
     ) -> list[str]:
-        """Sort addresses by how much of their section is indexed.
+        """Sort URLs by the share of their section that is listed.
 
-        With `skip_others`, leave out sections of which too little is indexed.
+        With `skip_others`, drop the sections below the minimum share.
         """
         all_pages = Counter(_site_section(key) for key in self._known)
 
@@ -378,18 +394,18 @@ class _Crawl:
         return sorted(urls, key=share, reverse=True)
 
     async def prepare(self) -> None:
-        """Find the departments whose sites ask for a delay."""
+        """Queue the department and office homepages, and load their crawl delays."""
         homes = self._departments.home_pages
         self._follow(homes.values())
         _, self._delays = await _allowed_pages(list(homes.values()))
 
     def _department_names(self, *, slow: bool) -> list[str]:
-        """Return the departments whose sites ask for a delay, or the others."""
+        """Return the departments on slow hosts, or those on other hosts."""
         homes = self._departments.home_pages.items()
         return [name for name, url in homes if (_site(url) in self._delays) == slow]
 
     async def quick_sites(self) -> AsyncGenerator[dict[str, LivePage]]:
-        """Read the sites without a delay, and the departments after the others."""
+        """Crawl hosts without a delay, with departments and offices last."""
         links = self._links
         remaining = _MAX_LINKED_PAGES
         for level in range(_LINK_DEPTH):
@@ -410,7 +426,7 @@ class _Crawl:
             yield pages
 
     async def quick_departments(self) -> AsyncGenerator[dict[str, LivePage]]:
-        """Read the pages of departments without a delay that were found so far."""
+        """Crawl the queued department and office pages on hosts without a delay."""
         names = self._department_names(slow=False)
         for depth in range(_DEPARTMENT_DEPTH):
             urls = self._departments.next_pages(names, depth)
@@ -422,9 +438,9 @@ class _Crawl:
             yield self._unread(pages)
 
     async def slow_sites(self) -> AsyncGenerator[dict[str, LivePage]]:
-        """Read the sites with a delay, which limits the number of pages."""
+        """Crawl slow hosts, where the delay limits the number of pages."""
         names = self._department_names(slow=True)
-        # Links within these sites, which are followed as far as those of other sites.
+        # URLs found on slow hosts, followed to the same depth as the general crawl.
         linked: list[str] = []
         for depth in range(_DEPARTMENT_DEPTH):
             urls = [*await self._slow[depth], *linked] if depth < _LINK_DEPTH else []
@@ -439,7 +455,7 @@ class _Crawl:
             yield self._unread(pages)
 
     async def other_pages(self) -> dict[str, LivePage]:
-        """Read the pages that are further away, in sections for students."""
+        """Fetch more distant pages from sections that the listed pages cover well."""
         urls = self._most_indexed_first(self._others, skip_others=True)
         urls, _ = await _allowed_pages(urls[:_MAX_OTHER_PAGES])
         urls = [url for url in urls if _site(url) not in self._delays]
@@ -449,7 +465,7 @@ class _Crawl:
 async def _as_they_come(
     *streams: AsyncIterator[dict[str, LivePage]],
 ) -> AsyncGenerator[dict[str, LivePage]]:
-    """Yield the stages of several streams in the order in which they finish."""
+    """Yield crawl stages from several streams in the order in which they finish."""
     waiting = {asyncio.ensure_future(anext(stream)): stream for stream in streams}
     try:
         while waiting:
@@ -471,13 +487,13 @@ async def _as_they_come(
 async def find_linked_pages(
     indexed: Iterable[str], links: Iterable[str]
 ) -> AsyncGenerator[dict[str, LivePage]]:
-    """Yield the CMU pages that the indexed pages lead to, by the linked address.
+    """Crawl linked pages, and yield them in stages by requested URL.
 
-    The pages come in stages, so that most of them can be used early.
+    Stages let the caller index most pages before the crawl ends.
 
-    `links` are the links of the indexed pages, including their menus. The indexed
-    pages were chosen for students, so the sections of the website that they cover
-    most completely are read first.
+    `indexed` are the URLs already in the index, and `links` are the URLs found on those
+    pages, including navigation menus. The listed pages were chosen for students, so the
+    crawl starts with the sections that they cover best.
     """
     crawl = _Crawl(indexed, links)
     await crawl.prepare()
@@ -485,7 +501,7 @@ async def find_linked_pages(
     async with contextlib.aclosing(stages):
         async for pages in stages:
             yield pages
-    # The slow sites can link to departments that were finished before.
+    # Slow hosts can link to departments whose crawl has already finished.
     async for pages in crawl.quick_departments():
         yield pages
     yield await crawl.other_pages()

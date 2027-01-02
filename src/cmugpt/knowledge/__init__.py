@@ -1,8 +1,9 @@
-"""Semantic search over the student guide and official CMU pages.
+"""Search over the student guide and CMU pages.
 
-`extract` parses pages and calendars, `index` builds and searches the passage
-index, `live` reads pages outside the index, and `tool` provides pre-response
-retrieval and the model-callable tools. pages.json lists the official pages.
+`extract` parses pages and calendars, `links` crawls linked pages, `live` fetches single
+pages, `keywords` provides BM25 search, and `index` builds and searches the index. `tool`
+provides pre-response retrieval and the model-callable tools. pages.json lists the
+official pages, and departments.json and offices.json list the websites to crawl.
 """
 
 from .index import page_index, start_indexing, stop_indexing

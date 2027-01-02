@@ -11,7 +11,7 @@ Bark has two services:
 - The Surface ([cmugpt-surface](https://git.cmu.dev/ScottyLabs/cmugpt-surface)) is the web application and its server. It authenticates users, stores chats, and forwards each message to the Agent.
 - The Agent (this repository) answers each message. It runs a LangGraph agent that calls models through OpenRouter and uses the campus tools the question needs. The checked answer is streamed back to the Surface.
 
-Campus data comes from the CMU MCP server ([mcp-server](https://git.cmu.dev/ScottyLabs/mcp-server)), which provides tools for maps, courses, dining, the student guide, and PRT buses over the Model Context Protocol. The Agent also keeps its own searchable index of the student guide and about 380 official CMU pages, and it can open other CMU pages up to two links away from them. OpenAI provides embeddings for memory and page retrieval, as well as content moderation. PostgreSQL stores user memory, the page index, and daily model usage costs. Semantic search over user memory uses the pgvector extension.
+Campus data comes from the CMU MCP server ([mcp-server](https://git.cmu.dev/ScottyLabs/mcp-server)), which provides tools for maps, courses, dining, the student guide, and PRT buses over the Model Context Protocol. The Agent also maintains its own search index of the student guide, about 380 official CMU pages, and the linked pages it finds by crawling CMU websites. If the index does not answer a question, the model can read a CMU page directly. OpenAI provides embeddings for memory and page retrieval, as well as content moderation. PostgreSQL stores user memory, the page index, and daily model usage costs. Semantic search over user memory uses the pgvector extension.
 
 ```mermaid
 flowchart TB
@@ -30,7 +30,7 @@ flowchart TB
     agent --> mcp
     agent --> openai
     agent --> postgres
-    agent -->|"daily refresh, linked pages"| pages
+    agent -->|"crawling, live page reads"| pages
 
     style agent stroke-width:3px
 ```
@@ -42,8 +42,8 @@ Each request goes through the stages below. Some of them overlap: moderation run
 1. Validation. The Surface sends the message, the chat history, and a hashed user identifier. The Agent validates the request size and checks the user's recorded model usage for the day. No model is called until these checks pass.
 1. Input moderation. `turn.py` sends the message to OpenAI's moderation endpoint and starts the agent at the same time, which shortens the wait for the first text. The agent can prepare the request, retrieve context, and call the model before the check completes, but nothing is sent to the user and no tool runs until then. If the moderation request itself fails, the message is allowed.
 1. Preparation. `planning.py` loads the campus tools, opens the memory store, and limits the length of the chat history. Every request includes all available tools except the groups the user has disabled, and the model decides which ones to call. All requests in a process share one MCP session, which `mcp_client.py` keeps open.
-1. Retrieval. The LangGraph graph in `graph.py` first builds the request-specific context: the current date, the stored facts recalled for the user, and the passages of CMU pages that best match the message.
-1. Execution. The graph then alternates between model calls and tool calls until the model produces a final answer. If the indexed pages lack an answer, the model can open [another CMU page](#pages-outside-the-index). Campus tools requested together run in parallel, and the model must answer after six rounds of tool calls. Tool results are cached for a limited time that depends on how often the data changes. If a lookup fails, the agent can use a stale cached result and disclose its age. Tool output is marked as untrusted data, and the system prompt tells the model not to follow instructions in it.
+1. Retrieval. The LangGraph graph in `graph.py` first builds the request-specific context: the current date, the stored facts recalled for the user, and the passages and excerpts from CMU pages that best match the message.
+1. Execution. The graph then alternates between model calls and tool calls until the model produces a final answer. If the retrieved content lacks the answer, the model can [read another CMU page](#linked-pages-and-live-retrieval). Campus tools requested together run in parallel, and the model must answer after six rounds of tool calls. Tool results are cached for a limited time that depends on how often the data changes. If a lookup fails, the agent can use a stale cached result and disclose its age. Tool output is marked as untrusted data, and the system prompt tells the model not to follow instructions in it.
 1. Streaming and guards. The answer is streamed to the Surface as Server-Sent Events while the model writes it. `guards.py` checks the text before it is sent and stops the stream if the answer exposes a secret or copies a long passage of the system prompt.
 1. Final response. The `maps/` package validates the requested map against the building catalog, and the complete answer is moderated. The `done` event then carries the final response. An answer that was stopped by a guard or flagged by moderation is replaced in this response, although some or all of its text may already have been streamed.
 1. Background work. One task extracts facts about the user from the exchange, stores the new ones for later conversations, and corrects the ones that are out of date. For a sample of the answers that used campus data, `answer_check.py` asks a small model which claims the retrieved evidence does not support. It logs the number and type of those claims without their text. Neither task delays the response.
@@ -89,13 +89,13 @@ cmugpt-agent/
 │   │
 │   ├── knowledge/              # Searchable index of CMU pages
 │   │   ├── pages.json          #   Official pages to index
-│   │   ├── departments.json    #   Home pages of schools and departments
-│   │   ├── offices.json        #   Home pages of student offices
+│   │   ├── departments.json    #   Homepages of schools and departments
+│   │   ├── offices.json        #   Homepages of student offices
 │   │   ├── extract.py          #   Page and calendar text, split into passages
 │   │   ├── index.py            #   Refresh, storage, and search
-│   │   ├── keywords.py         #   Keyword search
-│   │   ├── links.py            #   Discovery of linked CMU pages
-│   │   ├── live.py             #   Reading of CMU pages outside the index
+│   │   ├── keywords.py         #   BM25 keyword search
+│   │   ├── links.py            #   Crawler for linked pages
+│   │   ├── live.py             #   Page fetching and URL checks
 │   │   └── tool.py             #   The guide_search_pages and guide_read_page tools
 │   │
 │   ├── memory/                 # Per-user long-term memory
@@ -272,10 +272,10 @@ curl -s localhost:5055/api/health
 ```
 
 ```json
-{"status":"ok","commit":null,"memory":{"backend":"postgres","initialized":true,"semantic_search":true,"embedding_model":"text-embedding-3-large","ready":true},"campus_tools":{"configured":true,"connected":true,"count":28},"campus_pages":{"ready":true,"passages":3025,"linked_pages":3099,"read_at":"2026-12-31T23:24:32.638225-05:00"}}
+{"status":"ok","commit":null,"memory":{"backend":"postgres","initialized":true,"semantic_search":true,"embedding_model":"text-embedding-3-large","ready":true},"campus_tools":{"configured":true,"connected":true,"count":28},"campus_pages":{"ready":true,"passages":3026,"linked_pages":5593,"read_at":"2027-01-02T09:46:49.703403+00:00"}}
 ```
 
-`commit` is the deployed commit, or `null` when `COMMIT_HASH` is unset, as in local development. `backend` is `in-memory` when `DATABASE_URL` is unset, and `semantic_search` is `false` when `OPENAI_API_KEY` is unset. `campus_tools` shows whether the MCP session is open and how many tools the server publishes. `campus_pages` shows the size of the page index and when it was last refreshed. The first build of the listed pages takes about two minutes, or about five minutes through the relay. The linked pages are then added in stages over about half an hour. An MCP outage does not change the status, because the service still answers without campus data. If the memory store cannot be queried, the endpoint returns HTTP 503 with `"status": "degraded"`.
+`commit` is the deployed commit, or `null` when `COMMIT_HASH` is unset, as in local development. `backend` is `in-memory` when `DATABASE_URL` is unset, and `semantic_search` is `false` when `OPENAI_API_KEY` is unset. `campus_tools` shows whether the MCP session is open and how many tools the server publishes. `campus_pages` shows the number of passages and linked pages in the index, and when the guide or the listed pages were last fetched. The first build takes about two minutes, or about five minutes through the relay. Linked pages are then added in stages over about half an hour. An MCP outage does not change the status, because the service still answers without campus data. If the memory store cannot be queried, the endpoint returns HTTP 503 with `"status": "degraded"`.
 
 ## API
 
@@ -321,7 +321,7 @@ Before each request, the Agent compares the user's recorded model usage cost for
 
 ## Campus pages
 
-The Agent keeps a searchable index of the student guide and the official pages listed in `knowledge/pages.json`. To add a page, append an entry:
+The Agent indexes the student guide and the official pages listed in `knowledge/pages.json`. To add a page, append an entry and restart the service:
 
 ```json
 {"url": "https://www.cmu.edu/idplus/idcards/fees.html"}
@@ -330,20 +330,18 @@ The Agent keeps a searchable index of the student guide and the official pages l
 | Field | Description |
 | -- | -- |
 | `url` | Page to index and to link in answers |
-| `source` | Optional. Address to fetch instead of `url`, such as the calendar feed behind a calendar page |
+| `source` | Optional. URL to fetch instead of `url`, such as the calendar feed behind a calendar page |
 | `max_passages` | Optional. Number of passages to keep from the start of a long page |
 
 Choose pages that help students and do not require a login. Leave out news, staff directories, and pages for employees or alumni, because they compete with more useful pages in search results.
 
-Changes to `pages.json` take effect when the service restarts, and the index refreshes daily.
+These pages refresh daily. A page that is temporarily unavailable is kept for up to 14 days.
 
-### Pages outside the index
+### Linked pages and live retrieval
 
-The index also covers about 5,000 other CMU pages. Some are linked from the listed pages, and the others belong to the departments in `knowledge/departments.json` and the student offices in `knowledge/offices.json`, with up to 80 pages for each. To add one, add its home page to the file. These pages are refreshed weekly, which takes about half an hour.
+The Agent also crawls about 5,600 linked pages every week, including up to 80 from each website in `knowledge/departments.json` and `knowledge/offices.json`. To include another department or office, add its homepage to the corresponding file.
 
-If a search does not return the answer, the model can open up to three other CMU pages for each message.
-
-Pages can contain hidden instructions, so `live.py` opens only public HTTPS pages on `cmu.edu`. The address must come from the index, the user's message, or a page already opened for the same answer. Keep these restrictions when you change this code.
+If the retrieved content does not answer a question, the model can read up to three additional CMU pages per request. Pages can contain hidden instructions, so only public HTTPS pages on `cmu.edu` are allowed, and their URLs must come from the index, the user's message, or a page read earlier in the request. Keep these restrictions when you change this code.
 
 ## Testing
 

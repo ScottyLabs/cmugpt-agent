@@ -52,7 +52,7 @@ class TurnPlan:
     store: BaseStore | None
     # Whether the MCP tools are available. False during an MCP outage.
     campus_data_available: bool
-    # Search of the CMU pages for this answer, or None if it is unavailable or off.
+    # Page retrieval for this turn, or None if it is unavailable or disabled.
     pages: PageLookup | None = None
 
 

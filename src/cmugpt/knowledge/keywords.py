@@ -10,11 +10,11 @@ from array import array
 from collections import Counter
 from collections.abc import Iterable
 
-# Standard BM25 settings: how quickly repeated words stop adding to the score, and how strongly long texts are penalized.
+# Standard BM25 parameters for term frequency saturation (k1) and document length normalization (b).
 _REPETITION = 1.2
 _LENGTH_PENALTY = 0.75
 
-# Words that say nothing about the topic of a question. Almost every page names the university, so its name does not help either.
+# Stop words excluded from keyword search, including common references to CMU.
 _COMMON_WORDS = frozenset(
     [
         "a",
@@ -95,7 +95,10 @@ _COMMON_WORDS = frozenset(
 
 
 def _words(text: str) -> list[str]:
-    """Return the meaningful words, shortened so that other endings still match."""
+    """Tokenize text, remove stop words, and truncate words to six characters.
+
+    Truncation lets words with different endings match. Numbers are kept whole.
+    """
     return [
         word if word.isdigit() else word[:6]
         for word in re.findall(r"[a-z0-9]+", text.lower())
@@ -104,10 +107,10 @@ def _words(text: str) -> list[str]:
 
 
 class KeywordIndex:
-    """An index of texts that are identified by their position."""
+    """A BM25 keyword index keyed by document position."""
 
     def __init__(self, texts: Iterable[str]) -> None:
-        # Positions of the texts that contain each word, and how often they do.
+        # Document positions and term frequencies for each token.
         self._positions: dict[str, array[int]] = {}
         self._counts: dict[str, array[int]] = {}
         lengths: list[int] = []
@@ -124,7 +127,7 @@ class KeywordIndex:
         ]
 
     def scores(self, query: str) -> dict[int, float]:
-        """Return the score of every text that shares a word with the query."""
+        """Return the BM25 score of every document that shares a token with a query."""
         scores: dict[int, float] = {}
         for word in set(_words(query)):
             positions = self._positions.get(word)

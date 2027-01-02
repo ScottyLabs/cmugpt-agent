@@ -1,21 +1,22 @@
-"""Searchable index of the student guide and official CMU pages.
+"""Search index of the student guide and CMU pages.
 
-The index is small enough to keep in memory. It is persisted in PostgreSQL so pages
-do not need to be fetched and embedded again after a restart. Passages are stored
-separately from user memory, because thousands of them in the same vector index could
-crowd out a user's own facts.
+The student guide and the pages listed in pages.json are split into passages, and each
+passage has its own embedding. Linked pages are found by following links from the
+listed pages and by crawling the websites in departments.json and offices.json. Each
+linked page has one embedding of its title, headings, and opening text, and keyword
+search covers its text in short excerpts.
 
-The index refreshes once a day. A page that cannot be fetched keeps its earlier
-passages for a while, because its site may be down. A page that was deleted or is no
-longer listed is removed.
+Searches combine semantic and keyword rankings. Semantic search matches meaning, and
+keyword search finds exact details such as names and room numbers.
 
-The index also has the text of CMU pages that are one or two links away from the
-indexed pages. Each of these linked pages has a single embedding, of a short
-description, and keyword search covers the rest of its text. They are refreshed once
-a week.
+The guide and the listed pages refresh daily, and the linked pages refresh weekly. A
+listed page that was deleted or taken off the list is removed at the next refresh. Any
+other page that cannot be fetched is kept for 14 days, because the failure may be
+temporary.
 
-Searches combine the two rankings. Embeddings find text with the same meaning, and
-keywords find details such as names and room numbers.
+The index is kept in memory. It is persisted in PostgreSQL so that a restart does not
+fetch and embed every page again. Passages are stored separately from user memory,
+because thousands of them in the same vector index could crowd out a user's own facts.
 """
 
 import asyncio
@@ -65,10 +66,10 @@ _EMBED_MODEL = "text-embedding-3-large"
 _EMBED_DIMS = 1024
 _EMBED_TIMEOUT_SECONDS = 30.0
 _BATCH_SIZE = 32
-# Speed at which text is sent through the relay, in bytes per second.
-# It is 80% of the relay's limit, which leaves room for the searches of users.
+# Rate at which text is sent through the relay, in bytes per second.
+# This is 80% of the relay's limit, which leaves capacity for user searches.
 _RELAY_BYTES_PER_SECOND = 8_700
-# After a refused request, wait until the rate limit has room again, then continue more slowly.
+# After an HTTP 429 response, wait for the rate limit to reset, then continue at a lower rate.
 _RATE_LIMIT_WAIT_SECONDS = 60.0
 _RATE_LIMIT_SLOWDOWN = 0.75
 _MAX_REFUSED_REQUESTS = 10
@@ -79,7 +80,7 @@ _RETRY_DELAY = timedelta(minutes=15)
 
 _FETCH_TIMEOUT_SECONDS = 20.0
 _MAX_CONCURRENT_FETCHES = 4
-# Larger responses are skipped. The largest page in the list is about 150 KB.
+# Larger responses are skipped. The largest listed page is about 150 KB.
 _MAX_PAGE_BYTES = 3 * 1024 * 1024
 
 # Treat text repeated across this many pages as site navigation or footer content.
@@ -90,24 +91,25 @@ _MAX_PER_PAGE = 3
 
 _GUIDE_URL = "https://cmu.guide"
 
-
 _LINKED_REFRESH_INTERVAL = timedelta(days=7)
-# Number of saved rows to read at a time.
+# Number of rows to fetch from PostgreSQL at a time.
 _ROWS_PER_READ = 100
-# A page is removed if it could not be fetched for this long.
+# How long to keep a page that cannot be fetched.
 _UNREADABLE_PAGE_LIFETIME = timedelta(days=14)
-# Text kept from one linked page, in characters. Few pages are longer.
+# Maximum text stored for each linked page, in characters. Few pages are longer.
 _LINKED_PAGE_MAX_CHARS = 100_000
-# Length of the excerpts that keyword search finds in linked pages.
+# Maximum length of a linked-page excerpt, in characters.
 _EXCERPT_CHARS = 1_000
-# Length of a description, in characters: the headings of the page, then its first text. Longer descriptions found the right page only slightly more often.
+# Character limits for the headings and opening text used in linked-page embeddings.
+# Longer descriptions showed little improvement in retrieval accuracy.
 _DESCRIPTION_HEADING_CHARS = 600
 _DESCRIPTION_TEXT_CHARS = 500
 
-# Results that each ranking contributes to the combined one, and the constant that limits how much the first places count. 60 is the usual value.
+# Number of candidates per ranking, and the reciprocal rank fusion constant.
+# 60 is a common default for the constant.
 _COMBINED_CANDIDATES = 60
 _RANK_OFFSET = 60
-# A linked page is close to the best passage if its similarity is at most this much lower, or if its keyword score is at least as high. In testing, no linked page was close for most questions that the listed pages answer.
+# A linked page is close to the best passage if its similarity is at most this much lower, or if its keyword score is at least as high. In testing, most questions that the listed pages answer had no close linked page.
 _CLOSE_MARGIN = 0.05
 
 _LINK_RE = re.compile(r"\[([^\[\]]*)\]\((https?://[^)\s\[]+)\)")
@@ -150,19 +152,19 @@ class Match:
 
 @dataclass(frozen=True)
 class LinkedMatch:
-    """A linked page with its similarity to a query."""
+    """A linked page that matches a query."""
 
     page: Passage
     score: float
     # Whether the page matches about as well as the best passage.
     is_close: bool
-    # The parts of the page, from the best match to the worst, as (position, text).
+    # Excerpts as (position on the page, text), from the best match to the worst.
     excerpts: list[tuple[int, str]]
 
 
 @dataclass(frozen=True)
 class SearchResult:
-    """The best passages, and the best excerpts from linked pages."""
+    """The passages and linked pages that match a query, best first."""
 
     passages: list[Match]
     linked: list[LinkedMatch]
@@ -181,18 +183,18 @@ class _Page:
 
 @dataclass(frozen=True)
 class _Fetched:
-    """The result of reading one source, which is the official pages or the guide.
+    """Fetch results for either the official CMU pages or the student guide.
 
-    An earlier page that is in neither field was deleted or is no longer listed. If no
-    page could be read, the whole source is treated as unavailable.
+    A previously indexed page that is in neither field was deleted or is no longer
+    listed. If no page could be read, the whole source is treated as unavailable.
     """
 
     pages: list[_Page]
-    # Addresses of listed pages that could not be read but may still exist.
+    # URLs of pages that could not be fetched but may still exist.
     unavailable: set[str]
 
     def may_have(self, passage: Passage) -> bool:
-        """Return whether the page of an earlier passage may still exist."""
+        """Return whether the page of an indexed passage may still exist."""
         if not self.pages:
             return True
         oldest = datetime.now(UTC) - _UNREADABLE_PAGE_LIFETIME
@@ -218,7 +220,7 @@ async def _read_official_page(
 ) -> _Page:
     """Fetch one page listed in pages.json.
 
-    `source` is the address to fetch if it differs from the page to cite.
+    `source` is the URL to fetch if it differs from the page to cite.
     `max_passages` keeps only the start of a long page.
     """
     url = entry["url"]
@@ -356,16 +358,16 @@ def _passages_of(pages: list[_Page], read_at: datetime) -> list[Passage]:
 
 
 def _linked_passage(url: str, page: LivePage, read_at: datetime) -> Passage:
-    """Return a linked page as a passage with its full text.
+    """Convert a linked page to a single passage.
 
-    Its title, headings, and first text describe it for semantic search.
+    Its embedding covers only the title, headings, and opening text.
     """
     headings = "; ".join(dict.fromkeys(s.heading for s in page.sections if s.heading))
     text = "\n".join(
         f"## {section.heading}\n{section.text}" if section.heading else section.text
         for section in page.sections
     )
-    # Keep the text of each link without its address.
+    # Keep the text of each link without its URL.
     text = _LINK_RE.sub(r"\1", text)[:_LINKED_PAGE_MAX_CHARS]
     start = " ".join(section.text for section in page.sections)
     start = " ".join(_LINK_RE.sub(r"\1", start).split())
@@ -376,7 +378,7 @@ def _linked_passage(url: str, page: LivePage, read_at: datetime) -> Passage:
 
 
 def _combine(*rankings: list[int]) -> list[int]:
-    """Merge rankings so that an item near the top of several comes first."""
+    """Combine search rankings using reciprocal rank fusion."""
     scores: dict[int, float] = {}
     for ranking in rankings:
         for place, item in enumerate(ranking[:_COMBINED_CANDIDATES]):
@@ -387,8 +389,8 @@ def _combine(*rankings: list[int]) -> list[int]:
 class _Contents:
     """The searchable contents of the index.
 
-    They are never changed after they are built, so a search can run in a thread
-    while the index is refreshed.
+    They do not change after construction, so a search can run in a thread while the
+    index refreshes.
     """
 
     def __init__(
@@ -406,23 +408,23 @@ class _Contents:
         self.passages = list(unique.values())
         self.linked = list(others.values())
         keys = (*unique, *others)
-        # One row for each passage, followed by one for each linked page.
+        # One row per passage, followed by one row per linked page.
         self._matrix = np.array([(vectors or {})[key] for key in keys], np.float32)
-        # The vectors are views of the rows, so that they are stored only once.
+        # Reuse views of the embedding matrix to avoid duplicating vectors in memory.
         self.vectors: dict[str, _Vector] = {
             key: self._matrix[row] for row, key in enumerate(keys)
         }
 
-        # Where the excerpts of each linked page start and end in its text. Their text is not stored again, because it takes as much memory as the pages.
+        # Store excerpt offsets instead of duplicating page text in memory.
         self._spans = [split_spans(page.text, _EXCERPT_CHARS) for page in self.linked]
-        # The page of each excerpt, and the first excerpt of each page.
+        # Map each excerpt to its page, and each page to its first excerpt.
         self._excerpt_pages = array(
             "I", (n for n, spans in enumerate(self._spans) for _ in spans)
         )
         self._first_excerpts = array(
             "I", accumulate((len(spans) for spans in self._spans), initial=0)
         )
-        # Passages and excerpts share an index, so that their scores are comparable.
+        # Passages and excerpts share an index so that their BM25 scores are comparable.
         self._keywords = KeywordIndex(
             chain(
                 (f"{p.title}\n{p.heading}\n{p.topic or p.text}" for p in self.passages),
@@ -447,9 +449,9 @@ class _Contents:
         limit: int,
         min_score: float,
     ) -> SearchResult:
-        """Search by the words and the embedding of a query."""
+        """Rank passages and linked pages by similarity and keyword scores."""
         passage_words: dict[int, float] = {}
-        # The score of each excerpt, and of the best excerpt of each linked page.
+        # Keyword scores of each excerpt, and of the best excerpt of each linked page.
         excerpt_words: dict[int, float] = {}
         page_words: dict[int, float] = {}
         for position, score in self._keywords.scores(query).items():
@@ -480,7 +482,7 @@ class _Contents:
             if len(matches) == limit:
                 break
 
-        # A linked page is close to the best passage if it reaches one of these scores.
+        # A linked page that reaches either score is close to the best passage.
         close_similarity = float(passage_similarity.max(initial=0.0)) - _CLOSE_MARGIN
         close_words = max(passage_words.values(), default=0.0)
         linked: list[LinkedMatch] = []
@@ -498,9 +500,9 @@ class _Contents:
     def _excerpts_of(
         self, number: int, words: dict[int, float]
     ) -> list[tuple[int, str]]:
-        """Return the excerpts of a page that share a word with the query, best first.
+        """Return the excerpts of a page that match the query's keywords, best first.
 
-        If no excerpt does, return the start of the page.
+        If none match, return the first excerpt.
         """
         text, spans = self.linked[number].text, self._spans[number]
         first = self._first_excerpts[number]
@@ -537,7 +539,7 @@ class PageIndex:
         # Vectors by passage key. Vectors from an interrupted refresh are kept,
         # so that the next attempt continues where it stopped.
         self._vectors: dict[str, _Vector] = {}
-        # When the linked pages were last read completely. After an interrupted crawl this is still None or out of date, so that a restart begins another one.
+        # Completion time of the last full crawl. An interrupted crawl does not update it, so the next start begins a new crawl.
         self._crawled_at: datetime | None = None
 
     @property
@@ -555,7 +557,7 @@ class PageIndex:
 
     @property
     def read_at(self) -> datetime | None:
-        """Return when pages were last fetched."""
+        """Return when the guide or the listed pages were last fetched."""
         return max((passage.read_at for passage in self._passages), default=None)
 
     def status(self) -> dict[str, Any]:
@@ -575,8 +577,8 @@ class PageIndex:
     ) -> None:
         """Replace the contents of the index.
 
-        This takes about a second for the full index, so a running service calls it
-        in a thread.
+        Building the full index takes about a second, so call this in a thread while
+        the service is running.
         """
         contents = _Contents(passages, vectors, linked)
         self._contents, self._vectors = contents, contents.vectors
@@ -589,9 +591,9 @@ class PageIndex:
         min_score: float,
         timeout: float,
     ) -> SearchResult:
-        """Return the passages and the linked pages that best match a query.
+        """Return the passages and linked pages that best match a query.
 
-        Every result has at least the similarity `min_score`. Passages with the same
+        Every result has a similarity of at least `min_score`. Passages with the same
         text and different topics count once.
         """
         if not self.ready:
@@ -606,7 +608,7 @@ class PageIndex:
         )
 
     def page_text(self, url: str) -> str:
-        """Return the indexed text of a page, or an empty string."""
+        """Return the passages of a page as one text, or an empty string."""
         key = address_key(url)
         parts = (
             f"## {p.heading}\n{p.text}" if p.heading else p.text
@@ -616,7 +618,7 @@ class PageIndex:
         return "\n\n".join(dict.fromkeys(parts))
 
     def links_to(self, url: str) -> bool:
-        """Return whether the address comes from an indexed page or its links."""
+        """Return whether a URL is a linked page or appears in a passage."""
         return address_key(url) in self._contents.link_keys
 
     def _lacks_guide(self) -> bool:
@@ -629,7 +631,7 @@ class PageIndex:
         )
 
     def _differs_from_list(self) -> bool:
-        """Check whether the official pages in the index are those in pages.json."""
+        """Check whether the indexed URLs differ from those in pages.json."""
         indexed = {
             passage.url
             for passage in self._passages
@@ -640,7 +642,8 @@ class PageIndex:
     async def refresh(self, *, guide_only: bool = False) -> None:
         """Fetch the pages, embed the changed passages, and persist the index.
 
-        With `guide_only`, the official pages keep their current passages.
+        With `guide_only`, the official pages keep their current passages. Otherwise,
+        the linked pages are also crawled if they are due for a refresh.
         """
         guide = await _read_guide_pages()
         official = _Fetched([], set()) if guide_only else await _read_official_pages()
@@ -669,20 +672,21 @@ class PageIndex:
             )
 
     def _linked_pages_are_stale(self) -> bool:
-        """Check whether the linked pages are incomplete or due for a refresh."""
+        """Check whether the last full crawl is missing or due for a refresh."""
         due = datetime.now(UTC) - _LINKED_REFRESH_INTERVAL
         return self._crawled_at is None or self._crawled_at <= due
 
     async def _refresh_linked_pages(self, links: list[str]) -> None:
-        """Read the pages that the indexed pages lead to, and persist them.
+        """Crawl linked pages, then index and persist them in stages.
 
-        This takes about half an hour, so the pages are added to the index in stages.
-        `links` are the links on the official pages, including their menus.
+        A full crawl takes about half an hour, and stages make its first pages
+        searchable early. `links` are the URLs on the listed pages, including those in
+        navigation menus.
         """
         links += [url for p in self._passages for _, url in _LINK_RE.findall(p.text)]
         found: dict[str, Passage] = {}
         stages = find_linked_pages([p.url for p in self._passages], links)
-        # Stop reading other pages if one stage cannot be saved.
+        # Stop the crawl if a stage cannot be saved.
         async with contextlib.aclosing(stages):
             async for pages in stages:
                 read_at = datetime.now(UTC)
@@ -691,7 +695,7 @@ class PageIndex:
                 oldest = read_at - _UNREADABLE_PAGE_LIFETIME
                 earlier = [p for p in self._linked if p.url not in found]
                 linked = [*found.values(), *(p for p in earlier if p.read_at > oldest)]
-                # Saving writes every page again, so skip a stage that changes nothing.
+                # Saving rewrites the whole index, so skip a stage that changes nothing.
                 if not pages and len(linked) == len(self._linked):
                     continue
                 added = await self._embed_missing(linked)
@@ -706,7 +710,7 @@ class PageIndex:
         await self._save_crawl_time()
 
     async def _embed_missing(self, passages: list[Passage]) -> int:
-        """Embed the passages that have no vector yet, and return their number."""
+        """Embed the passages without a stored vector, and return their number."""
         missing = [p for p in passages if p.key not in self._vectors]
         speed = _RELAY_BYTES_PER_SECOND
         refused = start = 0
@@ -741,7 +745,7 @@ class PageIndex:
                 ("campus_linked_pages", self._linked),
             ):
                 name = sql.Identifier("agent_memory", table)
-                # Save each table on its own, so that a linked page that cannot be stored does not affect the listed pages.
+                # Save each table in its own transaction, so that a linked page that cannot be stored does not roll back the listed pages.
                 async with conn.transaction(), conn.cursor() as cursor:
                     await cursor.execute(sql.SQL("DELETE FROM {}").format(name))
                     await cursor.executemany(
@@ -752,7 +756,7 @@ class PageIndex:
                             "VALUES (%s, %s, %s, %s, %s, %s, %s, %s::real[]) "
                             "ON CONFLICT (key) DO NOTHING"
                         ).format(name),
-                        # Convert one vector at a time to save memory.
+                        # Convert one vector at a time to limit memory use.
                         (
                             (
                                 *(p.key, p.url, p.title, p.heading, p.text),
@@ -763,7 +767,7 @@ class PageIndex:
                     )
 
     async def _save_crawl_time(self) -> None:
-        """Record that the linked pages are complete, if a database is configured."""
+        """Persist the time of the last full crawl, if a database is configured."""
         pool = database_pool()
         if pool is None:
             return
@@ -784,7 +788,7 @@ class PageIndex:
 
         async def read(conn: AsyncConnection[Any], table: str) -> list[Passage]:
             passages: list[Passage] = []
-            # Read a few rows at a time. A vector takes eight times as much memory before it is converted, and Python would keep most of that memory.
+            # Read a few rows at a time. A vector takes eight times as much memory before conversion, and Python would keep most of that memory.
             async with conn.cursor("campus_pages", binary=True) as cursor:
                 name = sql.Identifier("agent_memory", table)
                 await cursor.execute(sql.SQL("SELECT * FROM {}").format(name))
@@ -823,8 +827,8 @@ class PageIndex:
     async def keep_current(self) -> None:
         """Load the persisted index, then refresh it once a day.
 
-        If pages.json has changed since the index was saved, the index is refreshed at
-        startup instead of at the next daily refresh.
+        The index refreshes at startup if pages.json has changed since it was saved, or
+        if the last full crawl is missing or older than a week.
 
         The guide comes from the MCP server, which can be down while the official
         pages are available. A missing guide is therefore retried on its own.
@@ -833,8 +837,7 @@ class PageIndex:
             await self.load()
         except Exception:
             logger.warning("cannot load the saved page index", exc_info=True)
-        # Check this only at startup.
-        # A listed page that stays unreadable would otherwise cause constant refreshes.
+        # Check this only at startup. A listed page that cannot be fetched would otherwise cause constant refreshes.
         is_outdated = self._differs_from_list() or self._linked_pages_are_stale()
         while True:
             stale = is_outdated or self._time_to_refresh() <= timedelta()

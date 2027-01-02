@@ -47,10 +47,10 @@ class FakeCampus:
             "gym": "<h1>Gym</h1><p>The gym opens at 7.</p>",
             "print": "<h1>Printing</h1><p>You can print for free.</p>",
         }
-        # Pages that fail as they would during an outage.
+        # Names of pages that return HTTP 503, as in an outage.
         self.failing: set[str] = set()
         self.embedded: list[str] = []
-        # Status codes for the next embedding requests, which are refused.
+        # Error status codes to return for the next embedding requests.
         self.refusals: list[int] = []
         self.app = FastAPI()
         self.app.post("/v1/embeddings")(self._embed)
@@ -132,7 +132,7 @@ async def test_refused_request_is_sent_again_more_slowly(
         await pages.refresh()
         assert await _find(pages, "gym") == ["The gym opens at 7."]
         assert await _find(pages, "print") == ["You can print for free."]
-        # The pause after a request depends on the length of its text.
+        # The pause after each request is proportional to the length of its text.
         refused, *pauses = waits
         lengths = sorted(len(text) for text in campus.embedded[:2])
         assert refused == index._RATE_LIMIT_WAIT_SECONDS
@@ -213,7 +213,7 @@ async def test_page_taken_off_the_list_is_removed_at_startup(
     pages = index.PageIndex()
     async with serve(campus.app, port):
         await pages.refresh()
-        # The list has changed since the index was saved, which is still current.
+        # Remove a page from the list while the saved index is still current.
         now = datetime.now(UTC)
         linked = index.Passage("https://www.cmu.edu/pool/", "", "", "Pool", now)
         vectors = pages._vectors | {linked.key: np.array(_vector("pool"), np.float32)}
@@ -306,13 +306,13 @@ async def test_new_pages_are_read_at_startup(
     async with serve(campus.app, port):
         monkeypatch.setattr(index, "_official_entries", lambda: [gym])
         await pages.refresh()
-        # The index is current, but two pages have been added to the list since.
+        # Add two pages to the list while the index is still current.
         entries = [gym, printing, unreadable]
         monkeypatch.setattr(index, "_official_entries", lambda: entries)
         with pytest.raises(asyncio.CancelledError):
             await pages.keep_current()
         assert await _find(pages, "print") == ["You can print for free."]
-    # The unreadable page waits for the next daily refresh.
+    # The unreadable page is not retried until the next daily refresh.
     assert waits[0] > index._RETRY_DELAY.total_seconds()
 
 
@@ -345,7 +345,7 @@ async def test_saved_copy_is_loaded_after_a_restart(
             assert restarted._linked == [pool]
             assert restarted._crawled_at == pages._crawled_at is not None
 
-            # A linked page that cannot be stored does not affect the listed pages.
+            # A linked page that cannot be stored does not roll back the listed pages.
             gym = [p for p in pages._passages if "gym" in p.text]
             broken = replace(pool, text="\0")
             vectors = pages._vectors | {broken.key: pages._vectors[pool.key]}
@@ -420,7 +420,7 @@ def test_html_keeps_links_and_drops_menus() -> None:
     assert to_passages(sections) == [
         Section("Repairs", "Use the [portal](https://cmu.test/portal).")
     ]
-    # Menus still lead to other pages.
+    # Links in navigation menus are extracted even though their text is not.
     assert links == ["https://cmu.test/dining/", "https://cmu.test/portal"]
 
 
@@ -504,7 +504,7 @@ def test_repeated_lines_are_removed() -> None:
     assert [page.sections[0].text for page in cleaned] == [
         f"Fact {n}" for n in range(index._BOILERPLATE_PAGES)
     ]
-    # Text on fewer pages can be a fact that they share.
+    # Text repeated on fewer pages may be a shared fact, so it is kept.
     assert index._without_boilerplate(pages[1:]) == pages[1:]
 
 

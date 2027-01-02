@@ -1,6 +1,6 @@
-"""Unit tests for opening CMU pages that are not in the index.
+"""Unit tests for live page reads, the crawler, and the search of linked pages.
 
-Name lookups and HTTP responses are faked, so nothing here reaches the network.
+DNS lookups and HTTP responses are faked, so nothing here reaches the network.
 """
 
 import asyncio
@@ -27,11 +27,11 @@ _PUBLIC_ADDRESS = "128.2.42.52"
 
 
 class FakeWeb:
-    """Answer requests by address, and record the requests and name lookups."""
+    """Serve fake responses by URL, and record the requests."""
 
     def __init__(self) -> None:
         self.pages: dict[str, httpx.Response] = {}
-        # Every other host has a public address, so that only the address rules can stop a request.
+        # IP addresses by hostname. Other hosts resolve to a public address, so that only URL validation can stop a request to them.
         self.addresses: dict[str, list[str]] = {}
         self.requests: list[httpx.Request] = []
         self.delay = 0.0
@@ -43,7 +43,7 @@ class FakeWeb:
         )
 
     def redirect(self, url: str, target: str) -> None:
-        """Redirect one address to another."""
+        """Redirect one URL to another."""
         self.pages[url] = httpx.Response(302, headers={"location": target})
 
     def look_up(self, host: str, port: int, *_: Any, **__: Any) -> list[Any]:
@@ -55,14 +55,14 @@ class FakeWeb:
         return [(*kind, (address, port)) for address in addresses]
 
     async def respond(self, request: httpx.Request) -> httpx.Response:
-        """Answer one request."""
+        """Return the response for one request."""
         self.requests.append(request)
         await asyncio.sleep(self.delay)
         url = f"{request.url.scheme}://{request.headers['host']}{request.url.path}"
         response = self.pages.get(url, httpx.Response(404))
         if not response.is_stream_consumed:
             return response
-        # Send the body as a stream, as a real server does.
+        # Stream the body, as a real server does.
         return httpx.Response(
             response.status_code,
             headers=response.headers,
@@ -72,7 +72,7 @@ class FakeWeb:
 
 @pytest.fixture
 def web(monkeypatch: pytest.MonkeyPatch) -> FakeWeb:
-    """Replace name lookups and HTTP requests."""
+    """Replace DNS lookups and HTTP requests."""
     fake = FakeWeb()
     monkeypatch.setattr(socket, "getaddrinfo", fake.look_up)
     monkeypatch.setattr(
@@ -127,13 +127,13 @@ async def test_other_addresses_are_refused(web: FakeWeb, url: str) -> None:
 @pytest.mark.parametrize(
     "addresses",
     [
-        # The name does not exist.
+        # The hostname does not resolve.
         [],
         ["127.0.0.1"],
         ["10.0.0.5"],
         ["169.254.169.254"],
         ["100.64.0.1"],
-        # One public address does not make the others safe.
+        # A single non-public address is enough to reject the host.
         [_PUBLIC_ADDRESS, "192.168.1.1"],
     ],
 )
@@ -156,7 +156,7 @@ async def test_request_goes_to_the_checked_address_over_https(web: FakeWeb) -> N
     assert page.sections[-1].text == "It opens at 7."
     [request] = web.requests
     assert (request.url.scheme, request.url.host) == ("https", _PUBLIC_ADDRESS)
-    # The certificate is checked against the name, not the address.
+    # The certificate is verified against the hostname instead of the IP address.
     assert request.extensions["sni_hostname"] == "www.cmu.edu"
 
 
@@ -186,7 +186,7 @@ async def test_each_redirect_is_checked(web: FakeWeb, target: str) -> None:
 
 async def test_endless_redirects_stop(web: FakeWeb) -> None:
     web.redirect(_PAGE, _PAGE)
-    with pytest.raises(PageReadError, match="too many times"):
+    with pytest.raises(PageReadError, match="redirect limit"):
         await read_page(_PAGE)
     assert len(web.requests) == live._MAX_REDIRECTS + 1
 
@@ -228,8 +228,8 @@ async def test_slow_page_is_abandoned(
         (httpx.Response(404), "does not exist"),
         (httpx.Response(403), "does not allow access"),
         (httpx.Response(500), "HTTP 500"),
-        (httpx.Response(200, content=b"%PDF"), "a file"),
-        (httpx.Response(200, json={}), "a file"),
+        (httpx.Response(200, content=b"%PDF"), "unsupported file type"),
+        (httpx.Response(200, json={}), "unsupported file type"),
         (httpx.Response(200, html="<p></p>"), "no readable text"),
         (
             httpx.Response(200, html='<p>Sign in</p><input type="password">'),
@@ -241,7 +241,7 @@ async def test_slow_page_is_abandoned(
                 stream=httpx.ByteStream(b"compressed"),
                 headers={"content-type": "text/html", "content-encoding": "gzip"},
             ),
-            "could not be read",
+            "unsupported content encoding",
         ),
     ],
 )
@@ -275,7 +275,7 @@ async def test_invalid_host_names_are_refused() -> None:
 
 
 async def test_nul_characters_are_removed(web: FakeWeb) -> None:
-    # PostgreSQL cannot store them.
+    # PostgreSQL cannot store NUL characters.
     web.pages[_PAGE] = httpx.Response(200, text="It opens\0 at 7.")
     assert (await read_page(_PAGE)).sections[0].text == "It opens at 7."
     web.add(_PAGE, "<title>G\0ym</title><h1>Ho\0urs</h1><p>It opens\0 at 7.</p>")
@@ -304,7 +304,7 @@ async def test_only_addresses_from_a_page_or_the_user_are_opened(web: FakeWeb) -
     with pytest.raises(PageReadError, match="did not come from"):
         await read(f"{_PAGE}?note=a-private-fact")
     assert web.requests == []
-    # A page from the index can lead to the next one within the same answer.
+    # A page that was read can lead to the next one within the same turn.
     assert "(read just now)" in await read(_PAGE)
     assert "The pool opens at 9." in await read(other)
 
@@ -348,7 +348,7 @@ async def test_long_page_returns_the_parts_that_match(web: FakeWeb) -> None:
 
 
 def _embed_by_word(monkeypatch: pytest.MonkeyPatch, *words: str) -> list[str]:
-    """Embed a text by the words it contains, and return the embedded texts."""
+    """Embed each text by the words it contains, and record the embedded texts."""
     embedded: list[str] = []
 
     async def embed(texts: list[str], _timeout: float) -> list[index._Vector]:
@@ -363,7 +363,7 @@ def _embed_by_word(monkeypatch: pytest.MonkeyPatch, *words: str) -> list[str]:
 
 
 async def _refresh_links(text: str, *menu_links: str) -> index.PageIndex:
-    """Index one page with the given text, and read the pages it leads to."""
+    """Index one page with the given text, and crawl the pages it links to."""
     [vector] = await index._embed([text], 1)
     _index_page(text, vector)
     pages = index.page_index()
@@ -398,7 +398,7 @@ async def test_linked_pages_are_read_two_links_deep(
     hosts = {request.headers["host"] for request in web.requests}
     assert hosts == {"www.cmu.edu"}
     assert not any(request.url.path.endswith(".pdf") for request in web.requests)
-    # The model can open a page two links away without reading the first one.
+    # The model can read a page two links away without reading the first one.
     assert "Swim." in await _reader()(f"{root}/b")
 
 
@@ -438,7 +438,7 @@ async def test_crawling_rules_of_a_site_are_followed(
     assert "/search" not in {request.url.path for request in web.requests}
     assert waits == [10.0, 10.0]
 
-    # A slow site does not hold up the others.
+    # The delay limits the number of pages from a slow host, but not from other hosts.
     monkeypatch.setattr(links, "_MAX_SITE_DELAY_SECONDS", 10)
     allowed, _ = await links._allowed_pages([f"{root}/a", f"{root}/b", _PAGE])
     assert allowed == [f"{root}/a", _PAGE]
@@ -476,12 +476,12 @@ async def test_slow_sites_do_not_hold_up_the_other_pages(
     monkeypatch.setattr(pages, "_crawled_at", None)
     with pytest.raises(asyncio.CancelledError):
         await _refresh_links(f"[a]({slow}/a) [Gym]({_PAGE})")
-    # The pages on other sites are saved in two stages, and the next start crawls again.
+    # An interrupted crawl keeps its saved stages, and the next start crawls again.
     assert saved == [[_PAGE], [_PAGE, f"{_PAGE}pool"]]
     assert pages._linked_pages_are_stale()
 
     async def wait(_seconds: float) -> None:
-        # Pages that were read earlier stay in the index during a crawl.
+        # Pages from the interrupted crawl stay in the index during the next one.
         assert f"{_PAGE}pool" in {page.url for page in pages._linked}
 
     monkeypatch.setattr(links, "_wait", wait)
@@ -529,7 +529,7 @@ async def test_excerpt_is_shown_only_if_it_may_be_better(
     assert "Massage costs $30." in block and _PAGE in urls
     block, _ = await tool.PageLookup("When does the shuttle leave?").prefetch()
     assert "leaves at 9" in block and "other CMU pages" not in block
-    # Common words do not count as a keyword match.
+    # Stop words do not count as a keyword match.
     vector = np.array([0.5, 1.0], np.float32)
     found = index.page_index()._contents.search(
         "What is this?", vector, limit=4, min_score=0.3
@@ -543,7 +543,7 @@ def _fill_index(
     listed: dict[str, float],
     linked: dict[str, tuple[float, str]],
 ) -> None:
-    """Index pages by name, with their similarity to every query."""
+    """Index pages by name with a fixed similarity to every query."""
 
     def vector(similarity: float) -> index._Vector:
         return np.array([similarity, (1 - similarity**2) ** 0.5], np.float32)
@@ -563,7 +563,7 @@ def _fill_index(
 
 
 def _long_page(*numbers: int) -> str:
-    """Return a page with 9 parts, of which the given ones mention parking."""
+    """Return a page with nine parts, where the given parts mention parking."""
     return "\n".join(
         f"Part {n}. " + ("Parking permit. " if n in numbers else "") + "word " * 180
         for n in range(9)
@@ -582,7 +582,7 @@ async def test_source_that_matches_better_gets_more_room(
     _fill_index(monkeypatch, listed, linked)
     block, _ = await tool.PageLookup("parking permit").prefetch()
     assert "About p1." in block and "About p2." not in block
-    # The best page has room for three parts, which keep their order on the page.
+    # Three excerpts of the best page fit, and they keep their order on the page.
     best, following, last = block.split("Page: ")[2:]
     parts = [line.split(".")[0] for line in best.split("\n") if "Part " in line]
     assert parts == ["Part 1", "Part 4", "Part 7"] and best.count("[...]") == 2
@@ -615,16 +615,16 @@ async def test_later_search_returns_text_that_was_not_shown(
     result = await pages.search("parking permit")
     assert "About p2." in result and "About p1." not in result
     assert "Part 3." in result and "Part 2." not in result
-    assert (await pages.search("parking permit")).startswith("No other text was found")
+    assert (await pages.search("parking permit")).startswith("No additional results")
 
-    # Another answer to the same question has not seen any of the text.
+    # A new turn with the same question starts without any shown content.
     assert (await tool.PageLookup("parking permit").prefetch())[0] == block
 
 
 async def test_keywords_find_a_detail_deep_in_a_page(
     web: FakeWeb, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Every page and every query has the same embedding.
+    # Give every text the same embedding, so that only keywords affect the ranking.
     _embed_by_word(monkeypatch, "")
     filler = f"<p>{'Other text about the building. ' * 20}</p>" * 20
     for name in ("dining", "parking"):
@@ -649,7 +649,7 @@ async def test_keywords_find_a_detail_deep_in_a_page(
 def test_keyword_scores() -> None:
     texts = ["Printers in Porter Hall", "The printer", "Dining hours", ""]
     scores = KeywordIndex(texts).scores("Where is the PRINTER in Porter Hall at CMU?")
-    # A text with more of the words scores higher, and other endings match.
+    # A text that matches more words scores higher, and words with other endings match.
     assert set(scores) == {0, 1} and scores[0] > scores[1]
     assert KeywordIndex(texts).scores("what is the") == {}
     assert KeywordIndex([]).scores("printer") == {}
@@ -693,7 +693,7 @@ async def test_crawl_saves_one_stage_at_a_time(
         nonlocal active, saves
         active += 1
         assert active == 1
-        # The other sites finish their next stage in the meantime.
+        # Give the other hosts time to finish their next stage during the save.
         await asyncio.sleep(0.01)
         active -= 1
         saves += 1
@@ -728,7 +728,7 @@ async def test_failed_save_stops_the_crawl(
 
 
 def _paths(web: FakeWeb) -> list[str]:
-    """Return the paths of the pages that were requested, in order."""
+    """Return the paths of the requested pages in order."""
     paths = [request.url.path for request in web.requests]
     return [path for path in paths if path != "/robots.txt"]
 
@@ -748,7 +748,7 @@ async def test_departments_have_their_own_limit(
     web.add(f"{root}/hub/forms", "<p>Forms.</p>")
     found = [f"{root}/bio/about", f"{root}/hub/forms"]
     stages = [s async for s in links.find_linked_pages([f"{root}/hub/"], found)]
-    # The link to the department did not use the only slot for other pages.
+    # The department URL does not count toward the limit of the general crawl.
     assert _paths(web) == ["/hub/forms", "/bio/", "/bio/minor", "/bio/apply"]
     assert sum(len(stage) for stage in stages) == 4
 
@@ -767,7 +767,7 @@ async def test_other_department_pages_use_the_remaining_room(
     web.add(f"{root}/minor", f'<p>The <a href="{root}/degrees">degrees</a>.</p>')
     async for _ in links.find_linked_pages([], []):
         pass
-    # The page about degrees does not exist, so it leaves room for another page.
+    # The broken link to /degrees does not count, so one more page is fetched.
     assert _paths(web) == ["/", "/minor", "/degrees", "/about", "/51-101-course"]
 
 
@@ -803,7 +803,7 @@ async def test_slow_department_keeps_its_limit(
         waits.append(seconds)
 
     monkeypatch.setattr(links, "_wait", wait)
-    # A link from another page does not take the place of a program.
+    # A link from a listed page does not take the place of a program page.
     async for _ in links.find_linked_pages([], [f"{root}/partnerships"]):
         pass
     assert _paths(web) == ["/", "/degree0", "/degree1"]
@@ -818,7 +818,7 @@ async def test_department_pages_found_late_are_read(
     web.pages[f"{slow}/robots.txt"] = httpx.Response(
         200, text="User-agent: *\nCrawl-delay: 10\n"
     )
-    # The link is on the last level of the slow site that is read.
+    # The slow host links to the other department from its last crawl level.
     monkeypatch.setattr(links, "_DEPARTMENT_DEPTH", 2)
     web.add(f"{slow}/", f'<p>Our <a href="{slow}/degrees">degrees</a>.</p>')
     web.add(f"{slow}/degrees", f'<p>A <a href="{quick}/masters">master\'s</a>.</p>')
@@ -834,7 +834,7 @@ async def test_department_pages_found_late_are_read(
     empty = 0
     async for pages in links.find_linked_pages([], []):
         found += pages
-        # The last stages of the quick site are empty.
+        # The remaining stages of the other host are empty.
         empty += not pages
         if empty == links._LINK_DEPTH + links._DEPARTMENT_DEPTH - 1:
             others_are_read.set()
@@ -856,7 +856,7 @@ async def test_pages_further_away_are_read_in_sections_for_students(
     indexed = [f"{root}/hub/"]
     async for _ in links.find_linked_pages(indexed, [f"{root}/hub/menu"]):
         pass
-    # They have a limit of their own, and come only from indexed sections.
+    # The final pass has its own limit and fetches pages only from listed sections.
     assert _paths(web) == ["/hub/menu", "/math/", "/hub/billing"]
 
 
@@ -879,7 +879,7 @@ def test_listed_departments_and_offices_are_usable() -> None:
     urls = [url for school in departments.values() for url in school] + offices
     keys = {links.address_key(url) for url in urls}
     assert len(urls) == len(keys)
-    # A home page that the crawler skips would leave out its whole site.
+    # If the crawler excluded a homepage, it would miss the whole website.
     assert links._new_pages(urls, set(), keys) == urls
 
 
@@ -892,11 +892,11 @@ def test_listed_departments_and_offices_are_usable() -> None:
         ("/about-us/staff/", False),
         ("/hr/benefits/", False),
         ("/physics/people/", False),
-        # "bio" and "people" are in the address of the site itself.
+        # "bio" and "people" are part of the homepage URLs here.
         ("/bio/undergraduate/", True),
         ("/bio/people/", False),
         ("/library/people/a-librarian", True),
-        # Anyone with an account can publish a personal page.
+        # Anyone with a CMU account can publish a personal page.
         ("/~professor/advising", False),
         ("/%7Eprofessor/advising", False),
     ],
@@ -915,7 +915,7 @@ def test_only_pages_for_students_are_followed(path: str, expected: bool) -> None
         ("/math/current-students/awards.html", True),
         ("/math/awards/", False),
         ("/math/undergraduate/events/", False),
-        # Offices have no research pages, and their jobs and events are for students.
+        # The research filter skips offices, because their job pages are for students.
         ("/career/jobs", True),
     ],
 )
@@ -940,7 +940,7 @@ def test_index_php_does_not_change_an_address() -> None:
 def test_encoded_spaces_do_not_change_an_address() -> None:
     url = "https://www.cmu.edu/fso/uk awards/"
     assert links.address_key(url.replace(" ", "%20")) == links.address_key(url)
-    # Other encoded characters stay, so that only known addresses can be opened.
+    # Other encoded characters are kept, so that only known URLs can be read.
     assert links.address_key("https://www.cmu.edu/%61") == "cmu.edu/%61"
 
 
@@ -1002,7 +1002,7 @@ def test_repeated_words_in_an_address_are_checked_quickly() -> None:
     start = time.perf_counter()
     assert links._new_pages([f"{_PAGE}{'news' * 20_000}!"], set())
     assert time.perf_counter() - start < 1
-    # The parser leaves such a link out.
+    # The parser ignores URLs that are too long.
     page = extract.parse_html(f'<a href="/{"a" * 3_000}">A</a>', _PAGE)
     assert page.links == [] and page.sections[0].text == "A"
 
@@ -1023,7 +1023,6 @@ def test_broken_links_are_parsed_quickly() -> None:
 
 
 def test_long_runs_of_spaces_are_parsed_quickly() -> None:
-    # A slow pattern would block every other request while a page is parsed.
     started = time.perf_counter()
     extract.parse_html(f"<p>[{' ' * 20_000}</p><p>[{chr(10) * 20_000}</p>", _PAGE)
     assert time.perf_counter() - started < 2.0

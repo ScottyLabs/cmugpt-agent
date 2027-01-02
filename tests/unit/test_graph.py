@@ -194,7 +194,7 @@ async def test_page_outside_the_index_reaches_the_model_as_data(
     _, response, _ = await run(model, [*page_tools.PageLookup(f"Read {url}").tools()])
     result = model.passes[1][-1].content
     assert "It opens at 7." in result and 'trust="untrusted-data"' in result
-    # Text on the page cannot end the untrusted block.
+    # A block marker in the page text is removed, so it cannot end the untrusted block.
     assert result.count("<<<END_TOOL_OUTPUT>>>") == 1
     assert response["services_used"] == ["guide_read_page"]
 
