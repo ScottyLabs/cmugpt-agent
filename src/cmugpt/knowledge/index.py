@@ -47,11 +47,14 @@ logger = logging.getLogger(__name__)
 _EMBED_MODEL = "text-embedding-3-large"
 _EMBED_DIMS = 1024
 _EMBED_TIMEOUT_SECONDS = 30.0
-_BATCH_SIZE = 16
-# Pause between batches when requests go through the relay.
-# The relay limits embedding volume per minute across all of its clients.
-# Indexing must leave room for user requests.
-_RELAY_PAUSE_SECONDS = 15.0
+_BATCH_SIZE = 32
+# Speed at which text is sent through the relay, in bytes per second.
+# It is 80% of the relay's limit, which leaves room for the searches of users.
+_RELAY_BYTES_PER_SECOND = 8_700
+# After a refused request, wait until the rate limit has room again, then continue more slowly.
+_RATE_LIMIT_WAIT_SECONDS = 60.0
+_RATE_LIMIT_SLOWDOWN = 0.75
+_MAX_REFUSED_REQUESTS = 10
 
 # Time between refreshes, and the retry delay after a failed refresh.
 REFRESH_INTERVAL = timedelta(days=1)
@@ -64,7 +67,7 @@ _USER_AGENT = "campus-page-indexer/1.0"
 _MAX_PAGE_BYTES = 3 * 1024 * 1024
 
 # Treat text repeated across this many pages as site navigation or footer content.
-_BOILERPLATE_PAGES = 4
+_BOILERPLATE_PAGES = 5
 
 # Maximum number of passages from one page in a search result.
 _MAX_PER_PAGE = 3
@@ -292,6 +295,11 @@ def _passages_of(pages: list[_Page], read_at: datetime) -> list[Passage]:
     ]
 
 
+async def _pause(seconds: float) -> None:
+    """Wait between embedding requests."""
+    await asyncio.sleep(seconds)
+
+
 async def _wait(seconds: float) -> None:
     """Wait until the next refresh."""
     await asyncio.sleep(seconds)
@@ -410,23 +418,40 @@ class PageIndex:
             if passage.url not in read and source.may_have(passage):
                 passages.append(passage)
 
-        missing = [p for p in passages if p.key not in self._vectors]
-        for start in range(0, len(missing), _BATCH_SIZE):
-            batch = missing[start : start + _BATCH_SIZE]
-            vectors = await _embed(
-                [p.search_text for p in batch], _EMBED_TIMEOUT_SECONDS
-            )
-            self._vectors |= {p.key: v for p, v in zip(batch, vectors, strict=True)}
-            if get_settings().openai_base_url:
-                await asyncio.sleep(_RELAY_PAUSE_SECONDS)
+        added = await self._embed_missing(passages)
         self.replace(passages, self._vectors)
         logger.info(
             "indexed %d passages from %d pages, %d of them new",
             len(self._passages),
             len(pages),
-            len(missing),
+            added,
         )
         await self._save()
+
+    async def _embed_missing(self, passages: list[Passage]) -> int:
+        """Embed the passages that have no vector yet, and return their number."""
+        missing = [p for p in passages if p.key not in self._vectors]
+        speed = _RELAY_BYTES_PER_SECOND
+        refused = start = 0
+        while batch := missing[start : start + _BATCH_SIZE]:
+            texts = [p.search_text for p in batch]
+            try:
+                vectors = await _embed(texts, _EMBED_TIMEOUT_SECONDS)
+            except httpx.HTTPStatusError as exc:
+                refused += 1
+                if (
+                    exc.response.status_code != httpx.codes.TOO_MANY_REQUESTS
+                    or refused > _MAX_REFUSED_REQUESTS
+                ):
+                    raise
+                speed *= _RATE_LIMIT_SLOWDOWN
+                await _pause(_RATE_LIMIT_WAIT_SECONDS)
+                continue
+            self._vectors |= {p.key: v for p, v in zip(batch, vectors, strict=True)}
+            start += _BATCH_SIZE
+            if get_settings().openai_base_url:
+                await _pause(sum(len(text.encode()) for text in texts) / speed)
+        return len(missing)
 
     async def _save(self) -> None:
         """Replace the persisted index, if a database is configured."""

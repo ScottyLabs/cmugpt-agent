@@ -11,7 +11,7 @@ Bark has two services:
 - The Surface ([cmugpt-surface](https://git.cmu.dev/ScottyLabs/cmugpt-surface)) is the web application and its server. It authenticates users, stores chats, and forwards each message to the Agent.
 - The Agent (this repository) answers each message. It runs a LangGraph agent that calls models through OpenRouter and uses the campus tools the question needs. The checked answer is streamed back to the Surface.
 
-Campus data comes from the CMU MCP server ([mcp-server](https://git.cmu.dev/ScottyLabs/mcp-server)), which provides tools for maps, courses, dining, the student guide, and PRT buses over the Model Context Protocol. The Agent also keeps its own searchable index of the student guide and about 85 official CMU pages. OpenAI provides embeddings for memory and page retrieval, as well as content moderation. PostgreSQL stores user memory, the page index, and daily model usage costs. Semantic search over user memory uses the pgvector extension.
+Campus data comes from the CMU MCP server ([mcp-server](https://git.cmu.dev/ScottyLabs/mcp-server)), which provides tools for maps, courses, dining, the student guide, and PRT buses over the Model Context Protocol. The Agent also keeps its own searchable index of the student guide and about 380 official CMU pages. OpenAI provides embeddings for memory and page retrieval, as well as content moderation. PostgreSQL stores user memory, the page index, and daily model usage costs. Semantic search over user memory uses the pgvector extension.
 
 ```mermaid
 flowchart TB
@@ -267,10 +267,10 @@ curl -s localhost:5055/api/health
 ```
 
 ```json
-{"status":"ok","commit":null,"memory":{"backend":"postgres","initialized":true,"semantic_search":true,"embedding_model":"text-embedding-3-large","ready":true},"campus_tools":{"configured":true,"connected":true,"count":28},"campus_pages":{"ready":true,"passages":839,"read_at":"2026-12-31T23:24:32.638225-05:00"}}
+{"status":"ok","commit":null,"memory":{"backend":"postgres","initialized":true,"semantic_search":true,"embedding_model":"text-embedding-3-large","ready":true},"campus_tools":{"configured":true,"connected":true,"count":28},"campus_pages":{"ready":true,"passages":3025,"read_at":"2026-12-31T23:24:32.638225-05:00"}}
 ```
 
-`commit` is the deployed commit, or `null` when `COMMIT_HASH` is unset, as in local development. `backend` is `in-memory` when `DATABASE_URL` is unset, and `semantic_search` is `false` when `OPENAI_API_KEY` is unset. `campus_tools` shows whether the MCP session is open and how many tools the server publishes. `campus_pages` shows the size of the page index and when it was last refreshed. The first build takes about half a minute, or about 12 minutes through the relay, which limits embedding requests. An MCP outage does not change the status, because the service still answers without campus data. If the memory store cannot be queried, the endpoint returns HTTP 503 with `"status": "degraded"`.
+`commit` is the deployed commit, or `null` when `COMMIT_HASH` is unset, as in local development. `backend` is `in-memory` when `DATABASE_URL` is unset, and `semantic_search` is `false` when `OPENAI_API_KEY` is unset. `campus_tools` shows whether the MCP session is open and how many tools the server publishes. `campus_pages` shows the size of the page index and when it was last refreshed. The first build takes about two minutes, or about five minutes through the relay. An MCP outage does not change the status, because the service still answers without campus data. If the memory store cannot be queried, the endpoint returns HTTP 503 with `"status": "degraded"`.
 
 ## API
 
@@ -316,9 +316,7 @@ Before each request, the Agent compares the user's recorded model usage cost for
 
 ## Campus pages
 
-The Agent fetches the student guide and the official pages listed in `knowledge/pages.json`, extracts their text, and splits it into passages. Each passage is stored with its embedding, and a search returns the passages closest to the query with a link to the original page.
-
-The student guide is included automatically. To add an official page, append an entry to `pages.json`:
+The Agent keeps a searchable index of the student guide and the official pages listed in `knowledge/pages.json`. To add a page, append an entry:
 
 ```json
 {"url": "https://www.cmu.edu/idplus/idcards/fees.html"}
@@ -330,7 +328,7 @@ The student guide is included automatically. To add an official page, append an 
 | `source` | Optional. Address to fetch instead of `url`, such as the calendar feed behind a calendar page |
 | `max_passages` | Optional. Number of passages to keep from the start of a long page |
 
-Choose pages with substantive content in the fetched HTML. Pages that rely entirely on client-side rendering are unsupported.
+Choose pages that help students and do not require a login. Leave out news, staff directories, and pages for employees or alumni, because they compete with more useful pages in search results.
 
 Changes to `pages.json` take effect when the service restarts, and the index refreshes daily.
 

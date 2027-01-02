@@ -12,11 +12,12 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.routing import APIRoute
 
-from cmugpt import memory, planning
+from cmugpt import memory, planning, relay
 from cmugpt.knowledge import extract, index, tool
 from cmugpt.knowledge.extract import Section, to_passages
 from cmugpt.schema import UserInput
@@ -46,11 +47,15 @@ class FakeCampus:
         # Pages that fail as they would during an outage.
         self.failing: set[str] = set()
         self.embedded: list[str] = []
+        # Status codes for the next embedding requests, which are refused.
+        self.refusals: list[int] = []
         self.app = FastAPI()
         self.app.post("/v1/embeddings")(self._embed)
         self.app.get("/{name}")(self._page)
 
     async def _embed(self, request: Request) -> dict[str, Any]:
+        if self.refusals:
+            raise HTTPException(self.refusals.pop(0))
         texts = (await request.json())["input"]
         self.embedded += texts
         return {"data": [{"embedding": _vector(text)} for text in texts]}
@@ -69,7 +74,7 @@ def campus(port: int, monkeypatch: pytest.MonkeyPatch) -> FakeCampus:
     fake = FakeCampus(port)
     monkeypatch.setenv("OPENAI_API_KEY", "test-openai-key")
     monkeypatch.setenv("OPENAI_BASE_URL", f"{fake.url}/v1")
-    monkeypatch.setattr(index, "_RELAY_PAUSE_SECONDS", 0.0)
+    monkeypatch.setattr(index, "_RELAY_BYTES_PER_SECOND", float("inf"))
     entries = [{"url": f"{fake.url}/gym"}, {"url": f"{fake.url}/print"}]
     monkeypatch.setattr(index, "_official_entries", lambda: entries)
     return fake
@@ -105,6 +110,42 @@ async def test_refresh_embeds_only_what_changed_and_keeps_unreadable_pages(
         assert len(campus.embedded) == 1
         assert await _find(pages, "gym") == ["The gym opens at 9."]
         assert await _find(pages, "print") == ["You can print for free."]
+
+
+async def test_refused_request_is_sent_again_more_slowly(
+    campus: FakeCampus, serve: Serve, port: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    waits: list[float] = []
+
+    async def pause(seconds: float) -> None:
+        waits.append(seconds)
+
+    monkeypatch.setattr(index, "_pause", pause)
+    monkeypatch.setattr(index, "_RELAY_BYTES_PER_SECOND", 1)
+    monkeypatch.setattr(index, "_BATCH_SIZE", 1)
+    pages = index.PageIndex()
+    async with serve(campus.app, port):
+        campus.refusals = [429]
+        await pages.refresh()
+        assert await _find(pages, "gym") == ["The gym opens at 7."]
+        assert await _find(pages, "print") == ["You can print for free."]
+        # The pause after a request depends on the length of its text.
+        refused, *pauses = waits
+        lengths = sorted(len(text) for text in campus.embedded[:2])
+        assert refused == index._RATE_LIMIT_WAIT_SECONDS
+        assert sorted(pauses) == [
+            length / index._RATE_LIMIT_SLOWDOWN for length in lengths
+        ]
+        # Other errors are not retried.
+        campus.refusals = [500]
+        campus.pages["gym"] = "<h1>Gym</h1><p>The gym opens at 9.</p>"
+        with pytest.raises(httpx.HTTPStatusError):
+            await pages.refresh()
+
+
+def test_indexing_leaves_room_in_the_relay_limit() -> None:
+    limit = relay._EMBEDDING_BYTES_PER_WINDOW / relay._RATE_WINDOW_SECONDS
+    assert 0.8 * limit >= index._RELAY_BYTES_PER_SECOND
 
 
 async def test_deleted_page_is_removed(
@@ -230,7 +271,7 @@ async def test_missing_guide_is_retried_without_the_official_pages(
     monkeypatch.setattr(index, "get_connection", object)
     monkeypatch.setattr(index, "_read_guide_pages", read_guide)
     monkeypatch.setattr(index, "_read_official_pages", count_official)
-    monkeypatch.setattr(index, "_RELAY_PAUSE_SECONDS", 0.0)
+    monkeypatch.setattr(index, "_RELAY_BYTES_PER_SECOND", float("inf"))
     pages = index.PageIndex()
     async with serve(campus.app, port):
         monkeypatch.setattr(index, "_wait", wait)
@@ -418,12 +459,14 @@ async def test_a_date_question_finds_the_whole_calendar_once(
 def test_repeated_lines_are_removed() -> None:
     pages = [
         index._Page(f"https://a.test/{n}", "", [Section("", f"Footer\nFact {n}")])
-        for n in range(4)
+        for n in range(index._BOILERPLATE_PAGES)
     ]
     cleaned = index._without_boilerplate(pages)
     assert [page.sections[0].text for page in cleaned] == [
-        f"Fact {n}" for n in range(4)
+        f"Fact {n}" for n in range(index._BOILERPLATE_PAGES)
     ]
+    # Text on fewer pages can be a fact that they share.
+    assert index._without_boilerplate(pages[1:]) == pages[1:]
 
 
 def test_every_listed_page_has_an_https_address() -> None:
