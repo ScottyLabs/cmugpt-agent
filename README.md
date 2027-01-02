@@ -330,7 +330,9 @@ The student guide is included automatically. To add an official page, append an 
 | `source` | Optional. Address to fetch instead of `url`, such as the calendar feed behind a calendar page |
 | `max_passages` | Optional. Number of passages to keep from the start of a long page |
 
-Choose pages with substantive content in the fetched HTML. Pages that rely entirely on client-side rendering are unsupported. The index refreshes daily and retains previously indexed content when a page cannot be fetched.
+Choose pages with substantive content in the fetched HTML. Pages that rely entirely on client-side rendering are unsupported.
+
+Changes to `pages.json` take effect when the service restarts, and the index refreshes daily.
 
 ## Testing
 

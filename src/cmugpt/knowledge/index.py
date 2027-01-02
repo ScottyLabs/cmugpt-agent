@@ -7,7 +7,8 @@ user memory, because thousands of them in the same vector index could crowd out
 a user's own facts.
 
 The index refreshes once a day. A page that cannot be fetched keeps its earlier
-passages.
+passages for a while, because its site may be down. A page that was deleted or is no
+longer listed is removed.
 """
 
 import asyncio
@@ -70,6 +71,9 @@ _MAX_PER_PAGE = 3
 
 _GUIDE_URL = "https://cmu.guide"
 
+# A page is removed if it could not be fetched for this long.
+_UNREADABLE_PAGE_LIFETIME = timedelta(days=14)
+
 
 @dataclass(frozen=True)
 class Passage:
@@ -114,6 +118,26 @@ class _Page:
     max_passages: int | None = None
 
 
+@dataclass(frozen=True)
+class _Fetched:
+    """The result of reading one source, which is the official pages or the guide.
+
+    An earlier page that is in neither field was deleted or is no longer listed. If no
+    page could be read, the whole source is treated as unavailable.
+    """
+
+    pages: list[_Page]
+    # Addresses of listed pages that could not be read but may still exist.
+    unavailable: set[str]
+
+    def may_have(self, passage: Passage) -> bool:
+        """Return whether the page of an earlier passage may still exist."""
+        if not self.pages:
+            return True
+        oldest = datetime.now(UTC) - _UNREADABLE_PAGE_LIFETIME
+        return passage.url in self.unavailable and passage.read_at > oldest
+
+
 async def _embed(texts: list[str], timeout: float) -> list["array[float]"]:
     """Return the embedding of each text."""
     response = await openai_api.post(
@@ -149,10 +173,11 @@ def _official_entries() -> list[dict[str, Any]]:
     return json.loads(Path(__file__).with_name("pages.json").read_text())
 
 
-async def _read_official_pages() -> list[_Page]:
-    """Fetch the pages listed in pages.json, skipping the ones that fail."""
+async def _read_official_pages() -> _Fetched:
+    """Fetch the pages listed in pages.json."""
     entries = _official_entries()
     limit = asyncio.Semaphore(_MAX_CONCURRENT_FETCHES)
+    unavailable: set[str] = set()
 
     async with httpx.AsyncClient(
         timeout=_FETCH_TIMEOUT_SECONDS,
@@ -165,20 +190,30 @@ async def _read_official_pages() -> list[_Page]:
                 try:
                     return await _read_official_page(client, entry)
                 except (httpx.HTTPError, ValueError) as exc:
+                    status = (
+                        exc.response.status_code
+                        if isinstance(exc, httpx.HTTPStatusError)
+                        else None
+                    )
+                    if status not in (httpx.codes.NOT_FOUND, httpx.codes.GONE):
+                        unavailable.add(entry["url"])
                     logger.warning(
-                        "cannot index %s (%s)", entry["url"], type(exc).__name__
+                        "cannot index %s (%s)",
+                        entry["url"],
+                        status or type(exc).__name__,
                     )
                     return None
 
         pages = await asyncio.gather(*(read(entry) for entry in entries))
-    return [page for page in pages if page is not None]
+    return _Fetched([page for page in pages if page is not None], unavailable)
 
 
-async def _read_guide_pages() -> list[_Page]:
+async def _read_guide_pages() -> _Fetched:
     """Fetch the student guide through the MCP server."""
+    unavailable: set[str] = set()
     connection = get_connection()
     if connection is None:
-        return []
+        return _Fetched([], unavailable)
 
     async def call(name: str, arguments: dict[str, Any]) -> Any:
         result = await connection.call_tool(name, arguments)
@@ -190,14 +225,15 @@ async def _read_guide_pages() -> list[_Page]:
     limit = asyncio.Semaphore(_MAX_CONCURRENT_FETCHES)
 
     async def read(path: str) -> _Page | None:
+        name = path.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+        url = f"{_GUIDE_URL}/" if name == "index" else f"{_GUIDE_URL}/{name}/"
         async with limit:
             try:
                 page = await call("guide_get_page", {"path": path})
             except Exception as exc:  # noqa: BLE001 - skip this page
                 logger.warning("cannot index %s (%s)", path, type(exc).__name__)
+                unavailable.add(url)
                 return None
-        name = path.rsplit("/", 1)[-1].rsplit(".", 1)[0]
-        url = f"{_GUIDE_URL}/" if name == "index" else f"{_GUIDE_URL}/{name}/"
         return _Page(
             url, f"CMU Guide: {page['title']}", parse_markdown(page["content"])
         )
@@ -206,11 +242,11 @@ async def _read_guide_pages() -> list[_Page]:
         listing = await call("guide_list_pages", {})
     except Exception as exc:  # noqa: BLE001 - continue with the official pages
         logger.warning("cannot list the guide pages (%s)", type(exc).__name__)
-        return []
+        return _Fetched([], unavailable)
     # Files outside this folder, such as the README, are not published pages.
     paths = [page["path"] for page in listing if "src/pages/" in page["path"]]
     pages = await asyncio.gather(*(read(path) for path in paths))
-    return [page for page in pages if page is not None]
+    return _Fetched([page for page in pages if page is not None], unavailable)
 
 
 def _without_boilerplate(pages: list[_Page]) -> list[_Page]:
@@ -348,20 +384,31 @@ class PageIndex:
             passage.url.startswith(_GUIDE_URL) for passage in self._passages
         )
 
+    def _differs_from_list(self) -> bool:
+        """Check whether the official pages in the index are those in pages.json."""
+        indexed = {
+            passage.url
+            for passage in self._passages
+            if not passage.url.startswith(_GUIDE_URL)
+        }
+        return indexed != {entry["url"] for entry in _official_entries()}
+
     async def refresh(self, *, guide_only: bool = False) -> None:
         """Fetch the pages, embed the changed passages, and persist the index.
 
         With `guide_only`, the official pages keep their current passages.
         """
         guide = await _read_guide_pages()
-        official = [] if guide_only else await _read_official_pages()
-        pages = _without_boilerplate(official) + guide
+        official = _Fetched([], set()) if guide_only else await _read_official_pages()
+        pages = _without_boilerplate(official.pages) + guide.pages
         if not pages:
             raise RuntimeError("no page could be read")
         passages = _passages_of(pages, datetime.now(UTC))
-        # Keep the earlier passages of pages that could not be fetched this time.
         read = {page.url for page in pages}
-        passages += [p for p in self._passages if p.url not in read]
+        for passage in self._passages:
+            source = guide if passage.url.startswith(_GUIDE_URL) else official
+            if passage.url not in read and source.may_have(passage):
+                passages.append(passage)
 
         missing = [p for p in passages if p.key not in self._vectors]
         for start in range(0, len(missing), _BATCH_SIZE):
@@ -441,6 +488,9 @@ class PageIndex:
     async def keep_current(self) -> None:
         """Load the persisted index, then refresh it once a day.
 
+        If pages.json has changed since the index was saved, the index is refreshed at
+        startup instead of at the next daily refresh.
+
         The guide comes from the MCP server, which can be down while the official
         pages are available. A missing guide is therefore retried on its own.
         """
@@ -448,15 +498,19 @@ class PageIndex:
             await self.load()
         except Exception:
             logger.warning("cannot load the saved page index", exc_info=True)
+        # Check this only at startup.
+        # A listed page that stays unreadable would otherwise cause constant refreshes.
+        is_outdated = self._differs_from_list()
         while True:
-            stale = self._time_to_refresh() <= timedelta()
+            stale = is_outdated or self._time_to_refresh() <= timedelta()
             if stale or self._lacks_guide():
                 try:
                     await self.refresh(guide_only=not stale)
+                    is_outdated = False
                 except Exception:
                     logger.warning("cannot refresh the page index", exc_info=True)
             delay = self._time_to_refresh()
-            if delay <= timedelta() or self._lacks_guide():
+            if is_outdated or delay <= timedelta() or self._lacks_guide():
                 delay = _RETRY_DELAY
             await _wait(delay.total_seconds())
 

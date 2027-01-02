@@ -8,7 +8,7 @@ import asyncio
 import tomllib
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +43,8 @@ class FakeCampus:
             "gym": "<h1>Gym</h1><p>The gym opens at 7.</p>",
             "print": "<h1>Printing</h1><p>You can print for free.</p>",
         }
+        # Pages that fail as they would during an outage.
+        self.failing: set[str] = set()
         self.embedded: list[str] = []
         self.app = FastAPI()
         self.app.post("/v1/embeddings")(self._embed)
@@ -54,6 +56,8 @@ class FakeCampus:
         return {"data": [{"embedding": _vector(text)} for text in texts]}
 
     async def _page(self, name: str) -> Response:
+        if name in self.failing:
+            return Response(status_code=503)
         if name not in self.pages:
             return Response(status_code=404)
         return Response(self.pages[name], media_type="text/html")
@@ -96,11 +100,107 @@ async def test_refresh_embeds_only_what_changed_and_keeps_unreadable_pages(
         await pages.refresh()
         campus.embedded.clear()
         campus.pages["gym"] = "<h1>Gym</h1><p>The gym opens at 9.</p>"
-        del campus.pages["print"]
+        campus.failing.add("print")
         await pages.refresh()
         assert len(campus.embedded) == 1
         assert await _find(pages, "gym") == ["The gym opens at 9."]
         assert await _find(pages, "print") == ["You can print for free."]
+
+
+async def test_deleted_page_is_removed(
+    campus: FakeCampus, serve: Serve, port: int
+) -> None:
+    pages = index.PageIndex()
+    async with serve(campus.app, port):
+        await pages.refresh()
+        del campus.pages["print"]
+        await pages.refresh()
+        assert await _find(pages, "print") == []
+        assert await _find(pages, "gym") == ["The gym opens at 7."]
+
+
+async def test_page_that_stays_unreadable_is_removed(
+    campus: FakeCampus, serve: Serve, port: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pages = index.PageIndex()
+    async with serve(campus.app, port):
+        await pages.refresh()
+        campus.failing.add("print")
+        monkeypatch.setattr(index, "_UNREADABLE_PAGE_LIFETIME", timedelta())
+        await pages.refresh()
+        assert await _find(pages, "print") == []
+
+
+@pytest.mark.parametrize("deleted", [True, False])
+async def test_outage_of_the_whole_site_removes_nothing(
+    campus: FakeCampus,
+    serve: Serve,
+    port: int,
+    monkeypatch: pytest.MonkeyPatch,
+    deleted: bool,
+) -> None:
+    async def read_guide() -> index._Fetched:
+        page = index._Page("https://cmu.guide/park/", "", [Section("", "Park")])
+        return index._Fetched([page], set())
+
+    pages = index.PageIndex()
+    async with serve(campus.app, port):
+        await pages.refresh()
+        if deleted:
+            campus.pages.clear()
+        else:
+            campus.failing |= set(campus.pages)
+        monkeypatch.setattr(index, "_UNREADABLE_PAGE_LIFETIME", timedelta())
+        monkeypatch.setattr(index, "_read_guide_pages", read_guide)
+        await pages.refresh()
+        assert await _find(pages, "gym") == ["The gym opens at 7."]
+        assert await _find(pages, "print") == ["You can print for free."]
+        assert await _find(pages, "park") == ["Park"]
+
+
+async def test_page_taken_off_the_list_is_removed_at_startup(
+    campus: FakeCampus, serve: Serve, port: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def wait(_seconds: float) -> None:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(index, "_wait", wait)
+    gym, _ = index._official_entries()
+    pages = index.PageIndex()
+    async with serve(campus.app, port):
+        await pages.refresh()
+        # The list has changed since the index was saved, which is still current.
+        monkeypatch.setattr(index, "_official_entries", lambda: [gym])
+        with pytest.raises(asyncio.CancelledError):
+            await pages.keep_current()
+        assert await _find(pages, "print") == []
+        assert await _find(pages, "gym") == ["The gym opens at 7."]
+
+
+async def test_deleted_guide_page_is_removed_unless_the_guide_is_down(
+    campus: FakeCampus, serve: Serve, port: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def page(name: str) -> index._Page:
+        url = f"https://cmu.guide/{name}/"
+        return index._Page(url, "", [Section("", f"{name} guide")])
+
+    guide = index._Fetched([page("park"), page("deadline")], set())
+
+    async def read_guide() -> index._Fetched:
+        return guide
+
+    monkeypatch.setattr(index, "_read_guide_pages", read_guide)
+    pages = index.PageIndex()
+    async with serve(campus.app, port):
+        await pages.refresh()
+        guide = index._Fetched([], set())
+        await pages.refresh()
+        assert await _find(pages, "deadline") == ["deadline guide"]
+        guide = index._Fetched([page("park")], set())
+        await pages.refresh(guide_only=True)
+        assert await _find(pages, "deadline") == []
+        assert await _find(pages, "park") == ["park guide"]
+        assert await _find(pages, "gym") == ["The gym opens at 7."]
 
 
 async def test_missing_guide_is_retried_without_the_official_pages(
@@ -110,10 +210,10 @@ async def test_missing_guide_is_retried_without_the_official_pages(
     official_reads = 0
     read_official = index._read_official_pages
 
-    async def read_guide() -> list[index._Page]:
-        return guide
+    async def read_guide() -> index._Fetched:
+        return index._Fetched(guide, set())
 
-    async def count_official() -> list[index._Page]:
+    async def count_official() -> index._Fetched:
         nonlocal official_reads
         official_reads += 1
         return await read_official()
@@ -140,6 +240,32 @@ async def test_missing_guide_is_retried_without_the_official_pages(
         assert await _find(pages, "gym") == ["The gym opens at 7."]
     assert official_reads == 1
     assert waits[0] == index._RETRY_DELAY.total_seconds() < waits[1]
+
+
+async def test_new_pages_are_read_at_startup(
+    campus: FakeCampus, serve: Serve, port: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gym, printing = index._official_entries()
+    unreadable = {"url": f"{campus.url}/missing"}
+    waits: list[float] = []
+
+    async def wait(seconds: float) -> None:
+        waits.append(seconds)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(index, "_wait", wait)
+    pages = index.PageIndex()
+    async with serve(campus.app, port):
+        monkeypatch.setattr(index, "_official_entries", lambda: [gym])
+        await pages.refresh()
+        # The index is current, but two pages have been added to the list since.
+        entries = [gym, printing, unreadable]
+        monkeypatch.setattr(index, "_official_entries", lambda: entries)
+        with pytest.raises(asyncio.CancelledError):
+            await pages.keep_current()
+        assert await _find(pages, "print") == ["You can print for free."]
+    # The unreadable page waits for the next daily refresh.
+    assert waits[0] > index._RETRY_DELAY.total_seconds()
 
 
 async def test_saved_copy_is_loaded_after_a_restart(
