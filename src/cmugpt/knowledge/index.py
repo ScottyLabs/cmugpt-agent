@@ -1,18 +1,21 @@
-"""Semantic index of the student guide and official CMU pages.
+"""Searchable index of the student guide and official CMU pages.
 
-The index is small enough to keep in memory, where ranking the passages takes a
-few milliseconds. It is persisted in PostgreSQL so pages do not need to be
-fetched and embedded again after a restart. Passages are stored separately from
-user memory, because thousands of them in the same vector index could crowd out
-a user's own facts.
+The index is small enough to keep in memory. It is persisted in PostgreSQL so pages
+do not need to be fetched and embedded again after a restart. Passages are stored
+separately from user memory, because thousands of them in the same vector index could
+crowd out a user's own facts.
 
 The index refreshes once a day. A page that cannot be fetched keeps its earlier
 passages for a while, because its site may be down. A page that was deleted or is no
 longer listed is removed.
+
+Searches combine the two rankings. Embeddings find text with the same meaning, and
+keywords find details such as names and room numbers.
 """
 
 import asyncio
 import hashlib
+import heapq
 import json
 import logging
 from collections import Counter
@@ -38,6 +41,7 @@ from .extract import (
     parse_markdown,
     to_passages,
 )
+from .keywords import KeywordIndex
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +80,10 @@ _GUIDE_URL = "https://cmu.guide"
 
 # A page is removed if it could not be fetched for this long.
 _UNREADABLE_PAGE_LIFETIME = timedelta(days=14)
+
+# Results that each ranking contributes to the combined one, and the constant that limits how much the first places count. 60 is the usual value.
+_COMBINED_CANDIDATES = 60
+_RANK_OFFSET = 60
 
 _Vector = npt.NDArray[np.float32]
 
@@ -300,6 +308,73 @@ def _passages_of(pages: list[_Page], read_at: datetime) -> list[Passage]:
     ]
 
 
+def _combine(*rankings: list[int]) -> list[int]:
+    """Merge rankings so that an item near the top of several comes first."""
+    scores: dict[int, float] = {}
+    for ranking in rankings:
+        for place, item in enumerate(ranking[:_COMBINED_CANDIDATES]):
+            scores[item] = scores.get(item, 0.0) + 1 / (_RANK_OFFSET + place)
+    return sorted(scores, key=lambda item: scores[item], reverse=True)
+
+
+class _Contents:
+    """The searchable contents of the index.
+
+    They are never changed after they are built, so a search can run in a thread
+    while the index is refreshed.
+    """
+
+    def __init__(
+        self,
+        passages: Iterable[Passage] = (),
+        vectors: dict[str, _Vector] | None = None,
+    ) -> None:
+        # Two pages can share a passage key only if they are the same page.
+        unique = {passage.key: passage for passage in passages}
+        self.passages = list(unique.values())
+        # One row for each passage.
+        self._matrix = np.array([(vectors or {})[key] for key in unique], np.float32)
+        # The vectors are views of the rows, so that they are stored only once.
+        self.vectors: dict[str, _Vector] = {
+            key: self._matrix[row] for row, key in enumerate(unique)
+        }
+        self._keywords = KeywordIndex(
+            f"{p.title}\n{p.heading}\n{p.topic or p.text}" for p in self.passages
+        )
+
+    def search(
+        self, query: str, target: _Vector, *, limit: int, min_score: float
+    ) -> list[Match]:
+        """Search by the words and the embedding of a query."""
+        similarity = np.asarray(self._matrix @ target, np.float32)
+        words = self._keywords.scores(query)
+        matches: list[Match] = []
+        per_page: Counter[str] = Counter()
+        seen: set[tuple[str, str]] = set()
+        for number in _combine(_most_similar(similarity), _best(words)):
+            passage = self.passages[number]
+            score = float(similarity[number])
+            if score < min_score or (passage.url, passage.text) in seen:
+                continue
+            seen.add((passage.url, passage.text))
+            per_page[passage.url] += 1
+            if per_page[passage.url] <= _MAX_PER_PAGE:
+                matches.append(Match(passage, score))
+            if len(matches) == limit:
+                break
+        return matches
+
+
+def _best(scores: dict[int, float]) -> list[int]:
+    """Return the items with the highest scores, best first."""
+    return heapq.nlargest(_COMBINED_CANDIDATES, scores, key=lambda n: scores[n])
+
+
+def _most_similar(similarity: _Vector) -> list[int]:
+    """Return the positions of the highest similarities, best first."""
+    return np.argsort(-similarity, kind="stable")[:_COMBINED_CANDIDATES].tolist()
+
+
 async def _pause(seconds: float) -> None:
     """Wait between embedding requests."""
     await asyncio.sleep(seconds)
@@ -314,12 +389,14 @@ class PageIndex:
     """In-memory index of passages and their embeddings."""
 
     def __init__(self) -> None:
-        self._passages: list[Passage] = []
-        # One row for each passage.
-        self._matrix = np.empty((0, _EMBED_DIMS), np.float32)
+        self._contents = _Contents()
         # Vectors by passage key. Vectors from an interrupted refresh are kept,
         # so that the next attempt continues where it stopped.
         self._vectors: dict[str, _Vector] = {}
+
+    @property
+    def _passages(self) -> list[Passage]:
+        return self._contents.passages
 
     @property
     def ready(self) -> bool:
@@ -340,39 +417,28 @@ class PageIndex:
         }
 
     def replace(self, passages: Iterable[Passage], vectors: dict[str, _Vector]) -> None:
-        """Replace the contents of the index."""
-        # Two pages can share a passage key only if they are the same page.
-        unique = {passage.key: passage for passage in passages}
-        self._passages = list(unique.values())
-        self._matrix = np.array([vectors[key] for key in unique], np.float32)
-        # The vectors are views of the rows, so that they are stored only once.
-        self._vectors = {key: self._matrix[row] for row, key in enumerate(unique)}
+        """Replace the contents of the index.
+
+        This takes a moment for the full index, so a running service calls it in a
+        thread.
+        """
+        contents = _Contents(passages, vectors)
+        self._contents, self._vectors = contents, contents.vectors
 
     async def search(
         self, query: str, *, limit: int, min_score: float, timeout: float
     ) -> list[Match]:
-        """Return matching passages ranked by similarity.
+        """Return the passages that best match a query.
 
-        Passages with the same text and different topics count once.
+        Every result has at least the similarity `min_score`. Passages with the same
+        text and different topics count once.
         """
         if not self.ready:
             return []
         [target] = await _embed([query], timeout)
-        similarity = np.asarray(self._matrix @ target, np.float32)
-        per_page: Counter[str] = Counter()
-        seen: set[tuple[str, str]] = set()
-        matches: list[Match] = []
-        for number in np.argsort(-similarity, kind="stable").tolist():
-            passage, score = self._passages[number], float(similarity[number])
-            if score < min_score or len(matches) == limit:
-                break
-            if (passage.url, passage.text) in seen:
-                continue
-            seen.add((passage.url, passage.text))
-            per_page[passage.url] += 1
-            if per_page[passage.url] <= _MAX_PER_PAGE:
-                matches.append(Match(passage, score))
-        return matches
+        return await asyncio.to_thread(
+            self._contents.search, query, target, limit=limit, min_score=min_score
+        )
 
     def page_text(self, url: str) -> str:
         """Return the indexed text of a page, or an empty string."""
@@ -419,7 +485,7 @@ class PageIndex:
                 passages.append(passage)
 
         added = await self._embed_missing(passages)
-        self.replace(passages, self._vectors)
+        await asyncio.to_thread(self.replace, passages, self._vectors)
         logger.info(
             "indexed %d passages from %d pages, %d of them new",
             len(self._passages),
@@ -499,8 +565,10 @@ class PageIndex:
         }
         vectors = {row["key"]: np.array(row["embedding"], np.float32) for row in rows}
         # Recompute the keys in case the way they are built has changed.
-        self.replace(
-            passages.values(), {p.key: vectors[key] for key, p in passages.items()}
+        await asyncio.to_thread(
+            self.replace,
+            passages.values(),
+            {p.key: vectors[key] for key, p in passages.items()},
         )
 
     def _time_to_refresh(self) -> timedelta:

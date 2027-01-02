@@ -91,6 +91,7 @@ cmugpt-agent/
 │   │   ├── pages.json          #   Official pages to index
 │   │   ├── extract.py          #   Page and calendar text, split into passages
 │   │   ├── index.py            #   Daily refresh, storage, and search
+│   │   ├── keywords.py         #   Keyword search
 │   │   └── tool.py             #   The guide_search_pages and guide_read_page tools
 │   │
 │   ├── memory/                 # Per-user long-term memory
