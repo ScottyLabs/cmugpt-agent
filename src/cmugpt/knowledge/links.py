@@ -15,7 +15,8 @@ import re
 from collections import Counter
 from collections.abc import AsyncGenerator, AsyncIterator, Iterable
 from pathlib import Path
-from urllib.parse import urlsplit
+from posixpath import normpath
+from urllib.parse import unquote, urlsplit, urlunsplit
 from urllib.robotparser import RobotFileParser
 
 from .live import USER_AGENT, LivePage, PageReadError, read_page
@@ -39,7 +40,7 @@ _CMU_HOST_RE = re.compile(r"(?:[a-z0-9-]{1,63}\.)*cmu\.edu")
 # Personal pages are excluded because anyone with a CMU account can publish one.
 _UNSUITABLE_RE = re.compile(
     r"//(?:login|cms-staging\.andrew)\.cmu\.edu|"
-    r"/(?:~|%7e)|andrew\.cmu\.edu/(?:user|afs)/|"
+    r"/~|cmu\.edu/(?:user|afs)(?:[/?]|$)|"
     r"\.(?:pdf|docx?|xlsx?|pptx?|zip|ics|mp4|png|jpe?g|gif)(?:\?|$)",
     re.IGNORECASE,
 )
@@ -102,17 +103,33 @@ def address_key(url: str) -> str:
     """Normalize a URL for comparison and deduplication.
 
     Remove the scheme, `www.`, the fragment, `index.html`, `index.php`, and a trailing
-    slash, and decode `%20`.
+    slash. Decode `%20`, and write the host in lowercase.
     """
     address = url.strip().split("#")[0].replace("%20", " ")
-    address = re.sub(r"^https?://(www\.)?", "", address, flags=re.IGNORECASE)
+    address = re.sub(
+        r"^https?://(?:www\.)?([^/?]*)",
+        lambda match: match[1].lower(),
+        address,
+        flags=re.IGNORECASE,
+    )
     address = re.sub(r"/index(\.|%2e)php(?=/|$)", "", address, flags=re.IGNORECASE)
-    return address.removesuffix("index.html").rstrip("/")
+    return address.removesuffix("/index.html").rstrip("/")
 
 
 def _site(url: str) -> str:
     """Return the host of a URL."""
     return urlsplit(url).netloc.lower()
+
+
+def _is_unsuitable(url: str) -> bool:
+    """Return whether a URL is excluded from the crawl.
+
+    Decode and normalize the path first, because a web server treats `//user/` and
+    `/%75ser/` like `/user/`.
+    """
+    parts = urlsplit(url)
+    path = normpath(f"/{unquote(parts.path).lstrip('/')}")
+    return bool(_UNSUITABLE_RE.search(urlunsplit(parts._replace(path=path))))
 
 
 def _site_section(key: str) -> str:
@@ -183,7 +200,7 @@ def _new_pages(
         if (
             _CMU_HOST_RE.fullmatch(parts.netloc.lower())
             and address_key(link) not in known
-            and not _UNSUITABLE_RE.search(link)
+            and not _is_unsuitable(link)
             and not _NOT_FOR_STUDENTS_RE.search(_path_within_site(link, sites))
         ):
             known.add(address_key(link))
@@ -318,13 +335,15 @@ class _Departments:
             pages.sort(key=_path_length)
             # At the last level, use the remaining crawl budget for lower-priority pages, with research pages last.
             if depth == _DEPARTMENT_DEPTH - 1:
-                others = [url for url in waiting if url not in pages]
+                first = set(pages)
+                others = [url for url in waiting if url not in first]
                 others.sort(
                     key=lambda url: (_mentions_research(url), _path_length(url))
                 )
                 pages += others
             pages = pages[: _MAX_DEPARTMENT_PAGES - self._read[name]]
-            self._waiting[name] = [url for url in waiting if url not in pages]
+            taken = set(pages)
+            self._waiting[name] = [url for url in waiting if url not in taken]
             chosen += pages
         return chosen
 
@@ -364,7 +383,7 @@ class _Crawl:
         for url, page in pages.items():
             # An allowed URL can redirect to an excluded one.
             if address_key(page.url) not in self._read and not (
-                _UNSUITABLE_RE.search(page.url)
+                _is_unsuitable(page.url)
             ):
                 self._read.add(address_key(page.url))
                 new[url] = page
@@ -445,7 +464,8 @@ class _Crawl:
         for depth in range(_DEPARTMENT_DEPTH):
             urls = [*await self._slow[depth], *linked] if depth < _LINK_DEPTH else []
             urls += self._departments.next_pages(names, depth)
-            urls, _ = await _allowed_pages(urls)
+            urls, found = await _allowed_pages(urls)
+            self._delays |= found
             pages = await _read_pages(urls, self._delays)
             self._departments.count(pages)
             links = [link for page in pages.values() for link in page.links]
@@ -457,7 +477,8 @@ class _Crawl:
     async def other_pages(self) -> dict[str, LivePage]:
         """Fetch more distant pages from sections that the listed pages cover well."""
         urls = self._most_indexed_first(self._others, skip_others=True)
-        urls, _ = await _allowed_pages(urls[:_MAX_OTHER_PAGES])
+        urls, found = await _allowed_pages(urls[:_MAX_OTHER_PAGES])
+        self._delays |= found
         urls = [url for url in urls if _site(url) not in self._delays]
         return self._unread(await _read_pages(urls, {}))
 

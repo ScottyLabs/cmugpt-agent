@@ -810,6 +810,30 @@ async def test_slow_department_keeps_its_limit(
     assert waits == [10.0] * 3
 
 
+async def test_delay_of_a_host_found_late_is_followed(
+    web: FakeWeb, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The department also uses its hostname without "www".
+    root, alias = "https://www.cs.cmu.edu", "https://cs.cmu.edu"
+    monkeypatch.setattr(links, "_DEPARTMENTS", {"CS": [f"{root}/"]})
+    for host in (root, alias):
+        web.pages[f"{host}/robots.txt"] = httpx.Response(
+            200, text="User-agent: *\nCrawl-delay: 10\n"
+        )
+    web.add(f"{root}/", f'<p>A <a href="{alias}/degree">degree</a>.</p>')
+    web.add(f"{alias}/degree", "<p>The degree.</p>")
+    waits: list[float] = []
+
+    async def wait(seconds: float) -> None:
+        waits.append(seconds)
+
+    monkeypatch.setattr(links, "_wait", wait)
+    async for _ in links.find_linked_pages([], []):
+        pass
+    assert _paths(web) == ["/", "/degree"]
+    assert waits == [10.0] * 2
+
+
 async def test_department_pages_found_late_are_read(
     web: FakeWeb, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -908,6 +932,25 @@ def test_only_pages_for_students_are_followed(path: str, expected: bool) -> None
 
 
 @pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("https://www.andrew.cmu.edu/user/someone/", False),
+        ("https://www.andrew.cmu.edu/user/", False),
+        ("https://www.andrew.cmu.edu//user/someone/", False),
+        ("https://www.andrew.cmu.edu/%75ser/someone/", False),
+        ("https://www.andrew.cmu.edu/a/../user/someone/", False),
+        ("https://www.cs.cmu.edu/afs/cs/user/someone/", False),
+        # These pages explain how to use AFS.
+        ("https://www.cmu.edu/computing/services/afs/", True),
+    ],
+)
+def test_personal_pages_are_excluded_however_the_url_is_written(
+    url: str, expected: bool
+) -> None:
+    assert links._new_pages([url], set()) == [url] * expected
+
+
+@pytest.mark.parametrize(
     ("path", "expected"),
     [
         ("/math/research/", False),
@@ -935,6 +978,16 @@ def test_index_php_does_not_change_an_address() -> None:
     addresses = ("/mhci", "/index.php/mhci", "/index%2ephp/mhci", "/index%2Ephp/mhci/")
     keys = {links.address_key(f"https://www.hcii.cmu.edu{a}") for a in addresses}
     assert keys == {"hcii.cmu.edu/mhci"}
+
+
+def test_host_case_does_not_change_an_address() -> None:
+    assert links.address_key("https://WWW.CMU.edu/Gym") == "cmu.edu/Gym"
+
+
+def test_only_a_whole_file_name_is_removed_from_an_address() -> None:
+    root = "https://www.cmu.edu/a"
+    assert links.address_key(f"{root}/index.html") == "cmu.edu/a"
+    assert links.address_key(f"{root}/reindex.html") == "cmu.edu/a/reindex.html"
 
 
 def test_encoded_spaces_do_not_change_an_address() -> None:
@@ -1012,6 +1065,39 @@ def test_many_small_pieces_are_parsed_quickly() -> None:
     page = extract.parse_html("<h1>Gym</h1>" + "<b>a</b> " * 150_000, _PAGE)
     assert len(page.sections[1].text) == 2 * 150_000 - 1
     assert time.perf_counter() - start < 5
+
+
+@pytest.mark.parametrize(
+    "html",
+    [
+        # Each table repeats the heading above it.
+        f"<h1>{'Gym ' * 100_000}</h1>{'<table>x' * 100_000}",
+        f"<h1>{'a<table>' * 100_000}",
+        "<h1>Gym</h1>" * 50_000,
+        "x</h1>" * 200_000,
+    ],
+    ids=["tables", "tables-in-heading", "headings", "end-tags"],
+)
+def test_many_sections_are_parsed_quickly(html: str) -> None:
+    start = time.perf_counter()
+    page = extract.parse_html(html, _PAGE)
+    assert time.perf_counter() - start < 5
+    assert sum(len(s.heading) + len(s.text) for s in page.sections) < 5_000_000
+
+
+def test_long_title_is_shortened() -> None:
+    # The title is part of every prompt and embedding request that uses the page.
+    page = extract.parse_html(f"<title>{'Gym ' * 10_000}</title>", _PAGE)
+    assert page.title.startswith("Gym Gym") and len(page.title) <= 300
+
+
+def test_text_after_the_last_allowed_section_is_kept(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(extract, "_MAX_SECTIONS", 2)
+    html = "<h1>Gym</h1><p>Open.</p><h2>Pool</h2><p>Closed.</p><table><td>7</table>"
+    page = extract.parse_html(html, _PAGE)
+    assert page.sections[-1] == Section("Gym", "Open.\nPool\nClosed.\n7")
 
 
 def test_broken_links_are_parsed_quickly() -> None:

@@ -52,6 +52,11 @@ PASSAGE_MAX_CHARS = 1_500
 _PASSAGE_MIN_CHARS = 300
 # Longer URLs are ignored. Filtering many of them would block the event loop.
 _MAX_LINK_CHARS = 2_000
+# Limits for malformed or hostile pages. Each table repeats the heading above it, so many tables under a long heading would otherwise take quadratic time and memory. The largest values in about 5,600 CMU pages were 688 characters and 367 sections.
+_MAX_HEADING_CHARS = 1_000
+_MAX_SECTIONS = 2_000
+# The title is part of every prompt and embedding request that uses the page.
+_MAX_TITLE_CHARS = 300
 
 
 @dataclass
@@ -107,7 +112,7 @@ class _PageParser(HTMLParser):
             self._skip_depth = 1
         elif tag == "title":
             self._in_title = True
-        elif tag in _HEADING_TAGS:
+        elif tag in _HEADING_TAGS and len(self.sections) < _MAX_SECTIONS:
             # A link around a heading would be split between two sections.
             self._link = ""
             self._end_text()
@@ -120,7 +125,7 @@ class _PageParser(HTMLParser):
             self._add(" | ")
         elif tag == "a":
             self._open_link(target)
-        elif tag in _BLOCK_TAGS:
+        elif tag in _BLOCK_TAGS or tag in _HEADING_TAGS:
             self._add("\n- " if tag == "li" else "\n")
 
     def handle_endtag(self, tag: str) -> None:
@@ -131,7 +136,7 @@ class _PageParser(HTMLParser):
         elif tag == "a" and self._link:
             self._add(f"]({self._link})")
             self._link = ""
-        elif tag in _HEADING_TAGS:
+        elif tag in _HEADING_TAGS and self._heading:
             self._end_text()
             self._heading = False
         elif tag == "table":
@@ -149,6 +154,9 @@ class _PageParser(HTMLParser):
         This helps keep header rows with their data, which preserves context such as
         the day that each column of opening hours applies to.
         """
+        if len(self.sections) >= _MAX_SECTIONS:
+            self._add("\n")
+            return
         self._end_text()
         self.sections.append(Section(self.sections[-1].heading, ""))
 
@@ -180,7 +188,8 @@ class _PageParser(HTMLParser):
         text = "".join(self._pieces)
         self._pieces.clear()
         if self._heading:
-            self.sections[-1].heading += text
+            heading = _collapse_space(self.sections[-1].heading + text)
+            self.sections[-1].heading = heading[:_MAX_HEADING_CHARS]
         else:
             self.sections[-1].text += text
 
@@ -190,11 +199,15 @@ class _PageParser(HTMLParser):
         self._end_text()
 
 
+def _collapse_space(text: str) -> str:
+    """Collapse each run of whitespace to a line break if it has one, or to a space."""
+    return re.sub(r"\s+", lambda m: " " if m[0].splitlines() == [m[0]] else "\n", text)
+
+
 def _tidy(text: str) -> str:
     """Collapse repeated spaces, blank lines, empty links, and empty list items."""
-    # Shorten runs of whitespace first, and keep their line breaks.
-    # The patterns below take quadratic time or worse on long runs.
-    text = re.sub(r"\s+", lambda m: " " if m[0].splitlines() == [m[0]] else "\n", text)
+    # The patterns below take quadratic time or worse on long runs of whitespace.
+    text = _collapse_space(text)
     # Remove links without text, such as those around images. Ending each URL at the next bracket avoids quadratic matching on malformed markup.
     text = re.sub(r"\[\s*\]\([^)\s\[]*\)", "", text)
     text = re.sub(
@@ -212,9 +225,8 @@ def parse_html(html: str, url: str) -> ParsedPage:
     parser.feed(html.replace("\0", ""))
     parser.close()
     sections = [Section(_tidy(s.heading), _tidy(s.text)) for s in parser.sections]
-    return ParsedPage(
-        " ".join("".join(parser.title_parts).split()), sections, list(parser.links)
-    )
+    title = " ".join("".join(parser.title_parts).split())[:_MAX_TITLE_CHARS]
+    return ParsedPage(title, sections, list(parser.links))
 
 
 def parse_markdown(markdown: str) -> list[Section]:
