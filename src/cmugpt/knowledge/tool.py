@@ -55,7 +55,7 @@ _CAMPUS_TIME_ZONE = ZoneInfo("America/New_York")
 _URL_RE = re.compile(r"https?://[^\s()<>\[\]]+")
 # A CMU address in a user's message, where the scheme is often left out.
 _TYPED_ADDRESS_RE = re.compile(
-    r"(?:[a-z0-9-]+\.)*cmu\.edu(?:/[^\s()<>\[\]\"']*)?", re.IGNORECASE
+    r"(?:[a-z0-9-]{1,63}\.){0,8}cmu\.edu(?:/[^\s()<>\[\]\"']*)?", re.IGNORECASE
 )
 
 

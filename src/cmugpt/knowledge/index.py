@@ -106,7 +106,7 @@ _DESCRIPTION_TEXT_CHARS = 500
 _COMBINED_CANDIDATES = 60
 _RANK_OFFSET = 60
 
-_LINK_RE = re.compile(r"\[([^\[\]]*)\]\((https?://[^)\s]+)\)")
+_LINK_RE = re.compile(r"\[([^\[\]]*)\]\((https?://[^)\s\[]+)\)")
 
 _Vector = npt.NDArray[np.float32]
 

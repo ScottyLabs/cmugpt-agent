@@ -256,6 +256,22 @@ async def test_plain_text_is_read(web: FakeWeb) -> None:
     assert (await read_page(_PAGE)).sections[0].text == "It opens at 7."
 
 
+@pytest.mark.parametrize("charset", ["idna", "hex", "undefined", "punycode", "unknown"])
+async def test_unusable_encodings_are_ignored(web: FakeWeb, charset: str) -> None:
+    web.pages[_PAGE] = httpx.Response(
+        200,
+        content=b"<p>It opens at 7.</p>",
+        headers={"content-type": f"text/html; charset={charset}"},
+    )
+    assert "It opens at 7." in (await read_page(_PAGE)).sections[0].text
+
+
+async def test_invalid_host_names_are_refused() -> None:
+    for name in ("a" * 64, ".".join(["a" * 60] * 5)):
+        with pytest.raises(PageReadError):
+            await read_page(f"https://{name}.cmu.edu/")
+
+
 async def test_nul_characters_are_removed(web: FakeWeb) -> None:
     # PostgreSQL cannot store them.
     web.pages[_PAGE] = httpx.Response(200, text="It opens\0 at 7.")
@@ -547,6 +563,82 @@ def test_keyword_scores() -> None:
     assert set(scores) == {0, 1} and scores[0] > scores[1]
     assert KeywordIndex(texts).scores("what is the") == {}
     assert KeywordIndex([]).scores("printer") == {}
+
+
+async def test_one_page_cannot_stop_a_crawl(
+    web: FakeWeb, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _embed_by_word(monkeypatch, "gym")
+    web.add(_PAGE, "<p>The gym opens at 7.</p>")
+    read = links.read_page
+
+    async def read_page(url: str) -> live.LivePage:
+        if url.endswith("/broken"):
+            raise RuntimeError
+        return await read(url)
+
+    monkeypatch.setattr(links, "read_page", read_page)
+    long_name = f"https://{'a' * 64}.cmu.edu/"
+    pages = await _refresh_links(
+        f"[a](https://www.cmu.edu/broken) [b]({long_name}) [Gym]({_PAGE})"
+    )
+    assert [page.url for page in pages._linked] == [_PAGE]
+
+
+@pytest.mark.parametrize("delay", ["\u00b2", "9" * 400, "9" * 5_000])
+async def test_site_with_malformed_rules_is_skipped(web: FakeWeb, delay: str) -> None:
+    robots = f"User-agent: *\nCrawl-delay: {delay}\n"
+    web.pages["https://guides.cmu.edu/robots.txt"] = httpx.Response(200, text=robots)
+    allowed, _ = await links._allowed_pages(["https://guides.cmu.edu/a", _PAGE])
+    assert allowed == [_PAGE]
+
+
+async def test_crawling_rules_are_read_a_few_at_a_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    active = most = 0
+
+    async def read_page(_url: str) -> live.LivePage:
+        nonlocal active, most
+        active += 1
+        most = max(most, active)
+        await asyncio.sleep(0)
+        active -= 1
+        raise PageReadError("This page does not exist.")
+
+    monkeypatch.setattr(links, "read_page", read_page)
+    monkeypatch.setattr(links, "_MAX_SITES", 20)
+    urls = [f"https://site{number}.cmu.edu/" for number in range(30)]
+    allowed, _ = await links._allowed_pages(urls)
+    assert allowed == urls[:20]
+    assert most == links._MAX_CONCURRENT_FETCHES
+
+
+def test_brackets_in_an_address_do_not_break_the_link() -> None:
+    html = '<p><a href="/search?a[]=1">Search</a></p>'
+    page = extract.parse_html(html, "https://www.cmu.edu/")
+    address = "https://www.cmu.edu/search?a%5B%5D=1"
+    assert page.links == [address]
+    assert index._LINK_RE.findall(page.sections[0].text) == [("Search", address)]
+
+
+async def test_slow_encoding_is_not_used(web: FakeWeb) -> None:
+    web.pages[_PAGE] = httpx.Response(
+        200,
+        content=b"abc-" + b"a9" * 500_000,
+        headers={"content-type": "text/plain; charset=punycode"},
+    )
+    started = time.perf_counter()
+    await read_page(_PAGE)
+    assert time.perf_counter() - started < 2.0
+
+
+def test_broken_links_are_parsed_quickly() -> None:
+    started = time.perf_counter()
+    extract.parse_html(f"<p>{'[](' * 50_000}</p>", _PAGE)
+    index._LINK_RE.findall("[a](http://x" * 50_000)
+    tool._TYPED_ADDRESS_RE.findall("a." * 50_000)
+    assert time.perf_counter() - started < 2.0
 
 
 def test_long_runs_of_spaces_are_parsed_quickly() -> None:

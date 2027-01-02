@@ -153,6 +153,8 @@ class _PageParser(HTMLParser):
             target = urljoin(self.url, href.strip())
         except ValueError:
             return ""
+        # Brackets would end the Markdown link early.
+        target = target.replace("[", "%5B").replace("]", "%5D")
         return target if target.startswith("http") else ""
 
     def _open_link(self, target: str) -> None:
@@ -174,8 +176,8 @@ def _tidy(text: str) -> str:
     # Shorten runs of whitespace first, and keep their line breaks.
     # The patterns below take quadratic time or worse on long runs.
     text = re.sub(r"\s+", lambda m: " " if m[0].splitlines() == [m[0]] else "\n", text)
-    # Links around images have no text.
-    text = re.sub(r"\[\s*\]\([^)\s]*\)", "", text)
+    # Links around images have no text. An address ends at the next bracket, because broken markup would otherwise take quadratic time.
+    text = re.sub(r"\[\s*\]\([^)\s\[]*\)", "", text)
     text = re.sub(
         r"\[\s*([^\[\]]*?)\s*\]\(", lambda m: f"[{' '.join(m[1].split())}](", text
     )

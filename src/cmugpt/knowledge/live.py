@@ -26,7 +26,11 @@ _MAX_BYTES = 2 * 1024 * 1024
 USER_AGENT = "Bark/1.0 (+https://bark.scottylabs.org)"
 
 _HTML_TYPES = frozenset(("text/html", "application/xhtml+xml"))
-_HOST_RE = re.compile(r"(?:[a-z0-9-]+\.)*cmu\.edu")
+# Encodings that web pages use. Others are read as UTF-8, because Python also has encodings that fail on ordinary text or take quadratic time.
+_CHARSETS = frozenset(
+    ["utf-8", "us-ascii", "iso-8859-1", "iso-8859-15", "windows-1252", "utf-16"]
+)
+_HOST_RE = re.compile(r"(?:[a-z0-9-]{1,63}\.)*cmu\.edu")
 _SIGN_IN_HOST = "login.cmu.edu"
 # A page with a password field and less text than this is a sign-in form.
 _SIGN_IN_MAX_CHARS = 1_000
@@ -82,7 +86,7 @@ async def _public_address(host: str) -> str:
         found = await loop.getaddrinfo(
             host, 443, family=socket.AF_INET, type=socket.SOCK_STREAM
         )
-    except OSError:
+    except (OSError, UnicodeError):
         found = []
     addresses = [str(entry[4][0]) for entry in found]
     if not addresses or not all(
@@ -135,11 +139,9 @@ async def _get(client: httpx.AsyncClient, url: SplitResult) -> tuple[str, str, s
                 raise PageReadError("This page is too large to read.")
     finally:
         await response.aclose()
-    try:
-        text = body.decode(response.charset_encoding or "utf-8", errors="replace")
-    except LookupError:
-        text = body.decode("utf-8", errors="replace")
-    return "", kind, text
+    charset = (response.charset_encoding or "").lower()
+    encoding = charset if charset in _CHARSETS else "utf-8"
+    return "", kind, body.decode(encoding, errors="replace")
 
 
 async def read_page(url: str) -> LivePage:

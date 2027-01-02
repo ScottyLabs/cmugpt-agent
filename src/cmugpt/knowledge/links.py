@@ -1,7 +1,7 @@
 """Find the CMU pages that are one or two links away from the indexed pages."""
 
 import asyncio
-import contextlib
+import logging
 import re
 from collections import Counter
 from collections.abc import AsyncIterator, Iterable
@@ -10,14 +10,18 @@ from urllib.robotparser import RobotFileParser
 
 from .live import USER_AGENT, LivePage, PageReadError, read_page
 
+logger = logging.getLogger(__name__)
+
 _LINK_DEPTH = 2
 # Maximum number of addresses to fetch, not counting those found on slow sites. CMU pages link to thousands more, so the ones that are most likely to help students are read first.
 _MAX_LINKED_PAGES = 3_500
 _MAX_CONCURRENT_FETCHES = 4
+# Maximum number of sites at each level. The pages link to about 200.
+_MAX_SITES = 500
 # Some sites ask for a delay between requests. At each level, only as many of their pages are read as fit in this time.
 _MAX_SITE_DELAY_SECONDS = 600
 
-_CMU_HOST_RE = re.compile(r"(?:[a-z0-9-]+\.)*cmu\.edu")
+_CMU_HOST_RE = re.compile(r"(?:[a-z0-9-]{1,63}\.)*cmu\.edu")
 # Files and sign-in pages cannot be read, and staging pages are drafts.
 _UNSUITABLE_RE = re.compile(
     r"//(?:login|cms-staging\.andrew)\.cmu\.edu|"
@@ -78,15 +82,23 @@ def _new_pages(links: Iterable[str], known: set[str]) -> list[str]:
     return pages
 
 
-async def _crawling_rules(host: str) -> RobotFileParser:
-    """Return the rules that a site sets for crawlers, or no rules if it has none."""
+async def _crawling_rules(host: str) -> tuple[RobotFileParser, float]:
+    """Return the rules that a site sets for crawlers, and its delay in seconds.
+
+    A site without rules can be read. A site with malformed rules is skipped.
+    """
     rules = RobotFileParser()
     try:
         page = await read_page(f"https://{host}/robots.txt")
         rules.parse(page.sections[0].text.splitlines())
+        return rules, float(rules.crawl_delay(USER_AGENT) or 0)
     except PageReadError:
         rules.parse([])
-    return rules
+    except Exception as exc:  # noqa: BLE001 - the rules can contain anything
+        logger.warning("cannot read the rules of %s (%s)", host, type(exc).__name__)
+        rules = RobotFileParser()
+        rules.parse(["User-agent: *", "Disallow: /"])
+    return rules, 0.0
 
 
 async def _wait(seconds: float) -> None:
@@ -96,19 +108,23 @@ async def _wait(seconds: float) -> None:
 
 async def _allowed_pages(urls: list[str]) -> tuple[list[str], dict[str, float]]:
     """Return the addresses that may be read, and the delay that each site asks for."""
-    hosts = list(dict.fromkeys(_site(url) for url in urls))
-    found = await asyncio.gather(*(_crawling_rules(host) for host in hosts))
-    rules = dict(zip(hosts, found, strict=True))
+    limit = asyncio.Semaphore(_MAX_CONCURRENT_FETCHES)
+
+    async def read_rules(host: str) -> tuple[RobotFileParser, float]:
+        async with limit:
+            return await _crawling_rules(host)
+
+    hosts = list(dict.fromkeys(_site(url) for url in urls))[:_MAX_SITES]
+    found = await asyncio.gather(*(read_rules(host) for host in hosts))
+    rules = {host: site for host, (site, _) in zip(hosts, found, strict=True)}
     delays = {
-        host: float(delay)
-        for host in hosts
-        if (delay := rules[host].crawl_delay(USER_AGENT))
+        host: delay for host, (_, delay) in zip(hosts, found, strict=True) if delay
     }
     counts: Counter[str] = Counter()
     allowed: list[str] = []
     for url in urls:
         host = _site(url)
-        if rules[host].can_fetch(USER_AGENT, url):
+        if host in rules and rules[host].can_fetch(USER_AGENT, url):
             counts[host] += 1
             if counts[host] * delays.get(host, 0) <= _MAX_SITE_DELAY_SECONDS:
                 allowed.append(url)
@@ -122,8 +138,12 @@ async def _read_pages(urls: list[str], delays: dict[str, float]) -> dict[str, Li
 
     async def read(url: str) -> None:
         async with limit:
-            with contextlib.suppress(PageReadError):
+            try:
                 pages[url] = await read_page(url)
+            except PageReadError:
+                pass
+            except Exception as exc:  # noqa: BLE001 - one page cannot stop the crawl
+                logger.warning("cannot read %s (%s)", url, type(exc).__name__)
 
     async def read_slowly(host: str) -> None:
         for url in urls:
