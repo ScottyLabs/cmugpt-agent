@@ -688,6 +688,19 @@ async def test_other_department_pages_use_the_remaining_room(
     assert _paths(web) == ["/", "/minor", "/degrees", "/about", "/51-101-course"]
 
 
+async def test_general_program_pages_come_before_research(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = "https://www.cmu.edu/math"
+    monkeypatch.setattr(links, "_DEPARTMENTS", {"Science": [f"{root}/"]})
+    sites = links._Departments()
+    names = ("student/awards", "student/a/b/c", "about", "student/a", "minor")
+    sites.set_aside(f"{root}/{name}" for name in names)
+    chosen = sites.next_pages(sites.home_pages, links._DEPARTMENT_DEPTH - 1)
+    paths = [url.removeprefix(f"{root}/") for url in chosen]
+    assert paths == ["minor", "student/a", "student/a/b/c", "about", "student/awards"]
+
+
 async def test_slow_department_keeps_its_limit(
     web: FakeWeb, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -745,7 +758,7 @@ async def test_department_pages_found_late_are_read(
     assert found == [f"{quick}/", f"{slow}/", f"{slow}/degrees", f"{quick}/masters"]
 
 
-async def test_student_pages_linked_from_departments_are_read(
+async def test_pages_further_away_are_read_in_sections_for_students(
     web: FakeWeb, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = "https://www.cmu.edu"
@@ -776,18 +789,73 @@ def test_pages_belong_to_the_closest_department() -> None:
         assert links._department_of(root + path, departments) == department
 
 
-def test_listed_departments_are_usable() -> None:
-    listed = Path(links.__file__).with_name("departments.json").read_text("utf-8")
-    urls = [url for school in json.loads(listed).values() for url in school]
-    assert len(urls) == len({links.address_key(url) for url in urls})
-    # A home page that the crawler skips would leave out its whole department.
-    assert links._new_pages(urls, set()) == urls
+def test_listed_departments_and_offices_are_usable() -> None:
+    folder = Path(links.__file__).parent
+    departments = json.loads((folder / "departments.json").read_text("utf-8"))
+    offices = json.loads((folder / "offices.json").read_text("utf-8"))
+    urls = [url for school in departments.values() for url in school] + offices
+    keys = {links.address_key(url) for url in urls}
+    assert len(urls) == len(keys)
+    # A home page that the crawler skips would leave out its whole site.
+    assert links._new_pages(urls, set(), keys) == urls
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("/hub/contact/staff.html", True),
+        ("/oie/about/staff.html", True),
+        ("/computing/start/faculty-staff.html", False),
+        ("/about-us/staff/", False),
+        ("/hr/benefits/", False),
+        ("/physics/people/", False),
+        # "bio" and "people" are in the address of the site itself.
+        ("/bio/undergraduate/", True),
+        ("/bio/people/", False),
+        ("/library/people/a-librarian", True),
+    ],
+)
+def test_only_pages_for_students_are_followed(path: str, expected: bool) -> None:
+    sites = ("cmu.edu/bio", "cmu.edu/library/people")
+    url = f"https://www.cmu.edu{path}"
+    assert links._new_pages([url], set(), sites) == [url] * expected
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("/math/research/", False),
+        ("/math/undergraduate/research-opportunities", True),
+        ("/math/current-students/awards.html", True),
+        ("/math/awards/", False),
+        ("/math/undergraduate/events/", False),
+        # Offices have no research pages, and their jobs and events are for students.
+        ("/career/jobs", True),
+    ],
+)
+def test_research_is_left_out_unless_it_is_for_students(
+    monkeypatch: pytest.MonkeyPatch, path: str, expected: bool
+) -> None:
+    root = "https://www.cmu.edu"
+    monkeypatch.setattr(links, "_DEPARTMENTS", {"Science": [f"{root}/math/"]})
+    monkeypatch.setattr(links, "_OFFICES", [f"{root}/career/"])
+    sites = links._Departments()
+    assert sites.set_aside([root + path]) == []
+    last = links._DEPARTMENT_DEPTH - 1
+    assert sites.next_pages(sites.home_pages, last) == [root + path] * expected
 
 
 def test_index_php_does_not_change_an_address() -> None:
     addresses = ("/mhci", "/index.php/mhci", "/index%2ephp/mhci", "/index%2Ephp/mhci/")
     keys = {links.address_key(f"https://www.hcii.cmu.edu{a}") for a in addresses}
     assert keys == {"hcii.cmu.edu/mhci"}
+
+
+def test_encoded_spaces_do_not_change_an_address() -> None:
+    url = "https://www.cmu.edu/fso/uk awards/"
+    assert links.address_key(url.replace(" ", "%20")) == links.address_key(url)
+    # Other encoded characters stay, so that only known addresses can be opened.
+    assert links.address_key("https://www.cmu.edu/%61") == "cmu.edu/%61"
 
 
 @pytest.mark.parametrize("delay", ["\u00b2", "9" * 400, "9" * 5_000])

@@ -1,8 +1,8 @@
 """Find CMU pages that are not listed in pages.json.
 
 They are the pages that are one or two links away from the indexed pages, and pages of
-the schools and departments in departments.json. Departments have thousands of pages,
-so each of them has its own limit and cannot push out the pages of student offices.
+the departments in departments.json and the student offices in offices.json. These
+sites have thousands of pages, so each has its own limit and cannot push out the others.
 """
 
 import asyncio
@@ -22,9 +22,9 @@ logger = logging.getLogger(__name__)
 
 _LINK_DEPTH = 2
 # Maximum number of addresses to fetch, not counting those found on slow sites. CMU pages link to thousands more, so the ones that are most likely to help students are read first.
-_MAX_LINKED_PAGES = 3_000
-# Maximum number of student pages to add that only departments or slow sites link to.
-_MAX_OTHER_PAGES = 200
+_MAX_LINKED_PAGES = 2_700
+# Maximum number of pages to add that are further away, in sections for students.
+_MAX_OTHER_PAGES = 500
 _MAX_CONCURRENT_FETCHES = 4
 # Maximum number of sites at each level. The pages link to about 200.
 _MAX_SITES = 500
@@ -42,10 +42,9 @@ _UNSUITABLE_RE = re.compile(
 # or donors. In a sample of 1,800 linked pages, 6% of these pages were for students,
 # compared with 63% of the others.
 _NOT_FOR_STUDENTS_RE = re.compile(
-    # At the start of a path, "bio" is the Department of Biological Sciences.
-    r"(?!^)/bios?(?:[/.]|$)|"
-    r"/(?:[a-z-]*news[a-z-]*|stories|archives?|people|directory|media|press|"
-    r"[a-z-]*faculty|[a-z-]*staff|hr|finance|procurement[a-z]*|leadership|"
+    r"/(?:[a-z-]*news[a-z-]*|friday-email|stories|archives?|people|directory|bios?|media|press|"
+    # The staff page of an office says whom students can contact.
+    r"[a-z-]*faculty|(?<!/about/)(?<!/contact/)[a-z-]*staff|hr|finance|procurement[a-z]*|leadership|"
     r"alumni|engage|giving|donors?|employers?|vendors?|brand|marketing[a-z-]*)"
     r"(?:[/.]|$)",
     re.IGNORECASE,
@@ -55,7 +54,11 @@ _NOT_FOR_STUDENTS_RE = re.compile(
 _DEPARTMENTS: dict[str, list[str]] = json.loads(
     Path(__file__).with_name("departments.json").read_text(encoding="utf-8")
 )
-# Maximum number of pages from one department, and how many links deep to look.
+# Student offices from the same index of which pages.json has less than 5% of the pages, so that they would be read last. They work like departments.
+_OFFICES: list[str] = json.loads(
+    Path(__file__).with_name("offices.json").read_text(encoding="utf-8")
+)
+# Maximum number of pages from one department or office, and how many links deep to look.
 _MAX_DEPARTMENT_PAGES = 80
 _DEPARTMENT_DEPTH = 4
 # Words in the addresses of pages about studying at a department. They are read first.
@@ -68,12 +71,21 @@ _PROGRAM_RE = re.compile(
 )
 # A course number in an address. Bark has a tool that looks up single courses, so their pages are not read first.
 _COURSE_NUMBER_RE = re.compile(r"(?<!\d)\d{2}-?\d{3}(?!\d)")
-# Parts of a path that mark events, research, and people on the site of a department.
+# Parts of a path that mark events and people on the site of a department.
 _NOT_ABOUT_STUDYING_RE = re.compile(
-    r"/(?:(?:[a-z]+-)?events?|calendar|seminars?|blog|research|labs?|publications?|"
-    r"projects?|works|awards?|spotlights?|profiles?|our-people|persons?|team|filter|"
-    r"fellows-and-alumni|success-stories|case-studies|magazine|jobs|20[0-2]\d)"
+    r"/(?:(?:[a-z]+-)?events?|blog|works|spotlights?|profiles?|our-people|persons?|"
+    r"team|filter|fellows-and-alumni|success-stories|case-studies|magazine|"
+    r"20[0-2]\d)(?:[/.-]|$)",
+    re.IGNORECASE,
+)
+# Parts of a path that mark research, unless they follow a part for students, as in "undergraduate/research-opportunities".
+_RESEARCH_RE = re.compile(
+    r"/(?:research|labs?|publications?|projects?|awards?|seminars?|calendar|jobs)"
     r"(?:[/.-]|$)",
+    re.IGNORECASE,
+)
+_FOR_STUDENTS_RE = re.compile(
+    r"student|undergrad|graduate|academic|education|course|admission|funding",
     re.IGNORECASE,
 )
 # Sections of the website in which the index has at least this share of the pages are read first. In the same sample, 70% of their pages were for students, compared with
@@ -84,10 +96,10 @@ _MIN_INDEXED_SHARE = 0.05
 def address_key(url: str) -> str:
     """Return a form of an address that ignores differences with no effect.
 
-    These are the scheme, `www.`, the fragment, `index.html`, `index.php`, and a
-    final slash.
+    These are the scheme, `www.`, the fragment, `index.html`, `index.php`, a final
+    slash, and whether spaces are encoded.
     """
-    address = url.strip().split("#")[0]
+    address = url.strip().split("#")[0].replace("%20", " ")
     address = re.sub(r"^https?://(www\.)?", "", address, flags=re.IGNORECASE)
     address = re.sub(r"/index(\.|%2e)php(?=/|$)", "", address, flags=re.IGNORECASE)
     return address.removesuffix("index.html").rstrip("/")
@@ -113,14 +125,47 @@ def _department_of(url: str, departments: Iterable[str]) -> str | None:
     return None
 
 
+def _path_within_site(url: str, sites: Iterable[str]) -> str:
+    """Return the path of an address after the address of its department or office."""
+    site = _department_of(url, sites)
+    if site is None:
+        return urlsplit(url).path
+    return address_key(url).split("?")[0].removeprefix(site)
+
+
 def _is_about_studying(url: str) -> bool:
     """Return whether the address of a department's page names a program or a service."""
     path = urlsplit(url).path
-    return bool(_PROGRAM_RE.search(path)) and not _COURSE_NUMBER_RE.search(path)
+    return bool(_PROGRAM_RE.search(path)) and not (
+        _COURSE_NUMBER_RE.search(path) or _mentions_research(url)
+    )
 
 
-def _new_pages(links: Iterable[str], known: set[str]) -> list[str]:
-    """Return the links to unknown CMU pages for students, and mark them as known."""
+def _path_length(url: str) -> tuple[bool, int]:
+    """Return how deep a page is in its site. Filtered and later lists come last."""
+    path, _, query = address_key(url).partition("?")
+    return bool(query), path.count("/")
+
+
+def _mentions_research(url: str) -> bool:
+    """Return whether an address has a part that marks research or awards."""
+    return bool(_RESEARCH_RE.search(urlsplit(url).path))
+
+
+def _is_about_research(path: str) -> bool:
+    """Return whether a path leads to research that is not presented to students."""
+    found = _RESEARCH_RE.search(path)
+    return bool(found) and not _FOR_STUDENTS_RE.search(path[: found.start()])
+
+
+def _new_pages(
+    links: Iterable[str], known: set[str], sites: Iterable[str] = ()
+) -> list[str]:
+    """Return the links to unknown CMU pages for students, and mark them as known.
+
+    `sites` are the keys of departments and offices. Their own address may contain a
+    word that is skipped elsewhere, such as "bio" for Biological Sciences.
+    """
     pages: list[str] = []
     for link in links:
         try:
@@ -131,7 +176,7 @@ def _new_pages(links: Iterable[str], known: set[str]) -> list[str]:
             _CMU_HOST_RE.fullmatch(parts.netloc.lower())
             and address_key(link) not in known
             and not _UNSUITABLE_RE.search(link)
-            and not _NOT_FOR_STUDENTS_RE.search(parts.path)
+            and not _NOT_FOR_STUDENTS_RE.search(_path_within_site(link, sites))
         ):
             known.add(address_key(link))
             pages.append(link)
@@ -216,11 +261,12 @@ async def _read_pages(urls: list[str], delays: dict[str, float]) -> dict[str, Li
 
 
 class _Departments:
-    """Choose the pages to read from each school and department, within a limit."""
+    """Choose the pages to read from each department and office, within a limit."""
 
     def __init__(self) -> None:
         # Home pages by their key, which every page of the department starts with.
-        self.home_pages = {
+        self._offices = {address_key(url): url for url in _OFFICES}
+        self.home_pages = self._offices | {
             address_key(url): url for school in _DEPARTMENTS.values() for url in school
         }
         # Links that have not been read yet, and the number of pages read so far.
@@ -234,7 +280,10 @@ class _Departments:
             name = _department_of(url, self.home_pages)
             if name is None:
                 others.append(url)
-            elif not _NOT_ABOUT_STUDYING_RE.search(urlsplit(url).path):
+            elif name in self._offices or not (
+                _NOT_ABOUT_STUDYING_RE.search(urlsplit(url).path)
+                or _is_about_research(urlsplit(url).path)
+            ):
                 self._waiting[name].append(url)
         return others
 
@@ -248,9 +297,15 @@ class _Departments:
                 for url in waiting
                 if address_key(url) in self.home_pages or _is_about_studying(url)
             ]
-            # Other pages use only the room that is left at the end.
+            # Pages closer to the home page are more general, so they come first.
+            pages.sort(key=_path_length)
+            # Other pages use only the room that is left at the end, research last.
             if depth == _DEPARTMENT_DEPTH - 1:
-                pages += [url for url in waiting if url not in pages]
+                others = [url for url in waiting if url not in pages]
+                others.sort(
+                    key=lambda url: (_mentions_research(url), _path_length(url))
+                )
+                pages += others
             pages = pages[: _MAX_DEPARTMENT_PAGES - self._read[name]]
             self._waiting[name] = [url for url in waiting if url not in pages]
             chosen += pages
@@ -276,7 +331,7 @@ class _Crawl:
         # Several addresses can redirect to the same page, which may be an indexed one.
         self._read = set(self._known)
         self._departments = _Departments()
-        # Pages outside the departments that departments and slow sites lead to.
+        # Pages outside the departments that are further away than the other pages.
         self._others: list[str] = []
         self._delays: dict[str, float] = {}
         # The pages on sites with a delay that each level of the other sites leads to.
@@ -296,7 +351,8 @@ class _Crawl:
 
     def _follow(self, links: Iterable[str]) -> list[str]:
         """Return the new addresses, without those that belong to a department."""
-        return self._departments.set_aside(_new_pages(links, self._known))
+        sites = self._departments.home_pages
+        return self._departments.set_aside(_new_pages(links, self._known, sites))
 
     def _most_indexed_first(
         self, urls: list[str], *, skip_others: bool = False
@@ -343,6 +399,7 @@ class _Crawl:
             pages = await _read_pages(urls, {})
             yield self._unread(pages)
             links = [link for page in pages.values() for link in page.links]
+        self._others += self._follow(links)
 
         async for pages in self.quick_departments():
             yield pages
@@ -377,7 +434,7 @@ class _Crawl:
             yield self._unread(pages)
 
     async def other_pages(self) -> dict[str, LivePage]:
-        """Read the pages for students that only departments or slow sites lead to."""
+        """Read the pages that are further away, in sections for students."""
         urls = self._most_indexed_first(self._others, skip_others=True)
         urls, _ = await _allowed_pages(urls[:_MAX_OTHER_PAGES])
         urls = [url for url in urls if _site(url) not in self._delays]
