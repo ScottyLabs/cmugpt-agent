@@ -4,6 +4,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import date
 from html.parser import HTMLParser
+from typing import NamedTuple
 from urllib.parse import urljoin
 
 # Elements whose text is not part of the page's content.
@@ -61,13 +62,24 @@ class Section:
     topic: str = ""
 
 
+class ParsedPage(NamedTuple):
+    """The content of an HTML page."""
+
+    title: str
+    sections: list[Section]
+    # Addresses of all links, including those in menus, whose text is left out.
+    links: list[str]
+
+
 @dataclass
 class _PageParser(HTMLParser):
-    """Collect the title, headings, and visible text of an HTML page."""
+    """Collect the title, headings, visible text, and links of an HTML page."""
 
     url: str
     title: str = ""
     sections: list[Section] = field(default_factory=lambda: [Section("", "")])
+    # A dictionary keeps the order of the links and drops repeated ones.
+    links: dict[str, None] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         super().__init__(convert_charrefs=True)
@@ -80,6 +92,9 @@ class _PageParser(HTMLParser):
         self._in_title = False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        target = self._target(dict(attrs).get("href")) if tag == "a" else ""
+        if target:
+            self.links[target.split("#")[0]] = None
         if self._skip_depth:
             self._skip_depth += tag == self._skipped_tag
         elif tag in _SKIPPED_TAGS:
@@ -98,7 +113,7 @@ class _PageParser(HTMLParser):
         elif tag in ("td", "th"):
             self._add(" | ")
         elif tag == "a":
-            self._open_link(dict(attrs).get("href") or "")
+            self._open_link(target)
         elif tag in _BLOCK_TAGS:
             self._add("\n- " if tag == "li" else "\n")
 
@@ -129,16 +144,22 @@ class _PageParser(HTMLParser):
         """
         self.sections.append(Section(self.sections[-1].heading, ""))
 
-    def _open_link(self, href: str) -> None:
-        """Start a Markdown link, so that answers can point to forms and portals."""
-        target = urljoin(self.url, href.strip())
-        if self._heading or self._link or not target.startswith("http"):
-            return
+    def _target(self, href: str | None) -> str:
+        """Return the full address of a link to another page, or an empty string."""
         # A link within the same page adds nothing to its text.
-        if href.startswith("#"):
-            return
-        self._link = target
-        self._add("[")
+        if not href or href.startswith("#"):
+            return ""
+        try:
+            target = urljoin(self.url, href.strip())
+        except ValueError:
+            return ""
+        return target if target.startswith("http") else ""
+
+    def _open_link(self, target: str) -> None:
+        """Start a Markdown link, so that answers can point to forms and portals."""
+        if target and not self._heading and not self._link:
+            self._link = target
+            self._add("[")
 
     def _add(self, text: str) -> None:
         section = self.sections[-1]
@@ -150,6 +171,9 @@ class _PageParser(HTMLParser):
 
 def _tidy(text: str) -> str:
     """Collapse repeated spaces, blank lines, empty links, and empty list items."""
+    # Shorten runs of whitespace first, and keep their line breaks.
+    # The patterns below take quadratic time or worse on long runs.
+    text = re.sub(r"\s+", lambda m: " " if m[0].splitlines() == [m[0]] else "\n", text)
     # Links around images have no text.
     text = re.sub(r"\[\s*\]\([^)\s]*\)", "", text)
     text = re.sub(
@@ -160,13 +184,14 @@ def _tidy(text: str) -> str:
     return "\n".join(line for line in cleaned if line not in ("", "-"))
 
 
-def parse_html(html: str, url: str) -> tuple[str, list[Section]]:
-    """Return the title and the sections of the HTML page at `url`."""
+def parse_html(html: str, url: str) -> ParsedPage:
+    """Return the title, the sections, and the links of the HTML page at `url`."""
     parser = _PageParser(url)
-    parser.feed(html)
+    # PostgreSQL cannot store NUL characters, which a few pages contain.
+    parser.feed(html.replace("\0", ""))
     parser.close()
     sections = [Section(_tidy(s.heading), _tidy(s.text)) for s in parser.sections]
-    return " ".join(parser.title.split()), sections
+    return ParsedPage(" ".join(parser.title.split()), sections, list(parser.links))
 
 
 def parse_markdown(markdown: str) -> list[Section]:
@@ -185,14 +210,14 @@ def parse_markdown(markdown: str) -> list[Section]:
     return sections
 
 
-def _split_long(text: str) -> list[str]:
-    """Split text at line breaks into parts of at most PASSAGE_MAX_CHARS."""
+def split_text(text: str, max_chars: int = PASSAGE_MAX_CHARS) -> list[str]:
+    """Split text at line breaks into parts of limited length."""
     parts = [""]
     for line in text.split("\n"):
         # A single line can be longer than a passage.
-        for start in range(0, max(len(line), 1), PASSAGE_MAX_CHARS):
-            piece = line[start : start + PASSAGE_MAX_CHARS]
-            if len(parts[-1]) + len(piece) + 1 > PASSAGE_MAX_CHARS:
+        for start in range(0, max(len(line), 1), max_chars):
+            piece = line[start : start + max_chars]
+            if len(parts[-1]) + len(piece) + 1 > max_chars:
                 parts.append("")
             parts[-1] += piece + "\n"
     return [part.strip() for part in parts if part.strip()]
@@ -207,7 +232,7 @@ def to_passages(sections: list[Section]) -> list[Section]:
             continue
         if not section.text:
             continue
-        for text in _split_long(section.text):
+        for text in split_text(section.text):
             last = passages[-1] if passages else None
             if (
                 last is not None

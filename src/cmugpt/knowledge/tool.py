@@ -1,19 +1,24 @@
-"""Pre-response retrieval and search tools for indexed CMU pages.
+"""Pre-response retrieval and the tools that search and read CMU pages.
 
 Retrieving passages before the first model call often saves the extra call that a
 search would need. The model can request additional searches for missing details
-or reformulated queries.
+or reformulated queries. If the index does not have the answer, the model can
+open a page that an indexed passage links to.
 """
 
 import logging
 import re
 from zoneinfo import ZoneInfo
 
-from langchain_core.tools import StructuredTool, ToolException
+from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, Field
 
 from ..guards import strip_block_markers
+from .extract import split_text
 from .index import Match, page_index
+from .keywords import KeywordIndex
+from .links import address_key
+from .live import PageReadError, read_page
 
 logger = logging.getLogger(__name__)
 
@@ -34,9 +39,21 @@ _SEARCH_LIMIT = 6
 _SEARCH_MIN_SCORE = 0.2
 _SEARCH_TIMEOUT_SECONDS = 5.0
 
+# Maximum length of the text returned from one page, in characters.
+# It is below the limit for tool results, which would cut off the end of a page.
+_PAGE_MAX_CHARS = 11_000
+
+# Maximum number of pages outside the index that one answer can open.
+# Each one adds a model call and up to a few thousand tokens.
+_MAX_LIVE_PAGES = 3
+
 _CAMPUS_TIME_ZONE = ZoneInfo("America/New_York")
 
 _URL_RE = re.compile(r"https?://[^\s()<>\[\]]+")
+# A CMU address in a user's message, where the scheme is often left out.
+_TYPED_ADDRESS_RE = re.compile(
+    r"(?:[a-z0-9-]+\.)*cmu\.edu(?:/[^\s()<>\[\]\"']*)?", re.IGNORECASE
+)
 
 
 def _format(matches: list[Match]) -> str:
@@ -52,6 +69,27 @@ def _format(matches: list[Match]) -> str:
             f"{passage.text}"
         )
     return "\n\n---\n\n".join(parts)
+
+
+def _matching_parts(text: str, topic: str) -> str:
+    """Return a page, or the parts of a long page that best match the topic.
+
+    The chosen parts keep their order on the page.
+    """
+    if len(text) <= _PAGE_MAX_CHARS:
+        return text
+    parts = split_text(text)
+    scores = KeywordIndex(parts).scores(topic)
+    chosen: list[int] = []
+    length = 0
+    for number in sorted(range(len(parts)), key=lambda n: -scores.get(n, 0.0)):
+        length += len(parts[number])
+        if length > _PAGE_MAX_CHARS:
+            break
+        chosen.append(number)
+    return "This page is long, so only the parts that best match are shown.\n\n" + (
+        "\n\n[...]\n\n".join(parts[number] for number in sorted(chosen))
+    )
 
 
 async def find_passages(query: str) -> tuple[str, list[str]]:
@@ -100,7 +138,21 @@ class SearchPagesArgs(BaseModel):
 class ReadPageArgs(BaseModel):
     """Arguments for guide_read_page."""
 
-    url: str = Field(..., description="The URL of a page from a search result.")
+    url: str = Field(
+        ...,
+        description=(
+            "The URL of a page from a search result, or a cmu.edu link from a "
+            "passage, a page you read, or the user's message."
+        ),
+    )
+    topic: str = Field(
+        "",
+        max_length=500,
+        description=(
+            "A complete question that the page should answer. A long page returns "
+            "only the parts that match it."
+        ),
+    )
 
 
 async def _search_pages(query: str) -> str:
@@ -113,15 +165,54 @@ async def _search_pages(query: str) -> str:
     return _format(matches) or "No matching pages were found."
 
 
-async def _read_page(url: str) -> str:
-    text = page_index().page_text(url)
-    if not text:
-        raise ToolException("This page is not in the index.")
-    return text
+class _PageReader:
+    """Read pages for one answer, from the index or from the CMU website.
+
+    A page outside the index is opened only if its address comes from the index, the
+    user's message, or a page opened for the same answer. Text
+    on a page could otherwise make the model put private data, such as remembered
+    facts, in an address that it makes up.
+    """
+
+    def __init__(self, message: str) -> None:
+        self._message = message
+        self._seen = {
+            address_key(f"https://{address.rstrip('.,;:!?')}")
+            for address in _TYPED_ADDRESS_RE.findall(message)
+        }
+        self._opened = 0
+
+    async def read(self, url: str, topic: str = "") -> str:
+        """Return the text of a page. Raise PageReadError if it cannot be read."""
+        topic = topic or self._message
+        if text := page_index().page_text(url):
+            return _matching_parts(text, topic)
+        if not page_index().links_to(url) and address_key(url) not in self._seen:
+            raise PageReadError(
+                "This address did not come from a CMU page or from the user. "
+                f"Use {SEARCH_PAGES_TOOL_NAME} instead, and do not link to it."
+            )
+        if self._opened == _MAX_LIVE_PAGES:
+            raise PageReadError(
+                "No more pages can be opened for this answer. Answer with what you "
+                "have, say what is missing, and link to this page."
+            )
+        self._opened += 1
+        page = await read_page(url)
+        text = "\n\n".join(
+            f"## {section.heading}\n{section.text}" if section.heading else section.text
+            for section in page.sections
+            if section.text
+        )
+        self._seen |= {address_key(link) for link in _URL_RE.findall(text)}
+        return (
+            f"Page: {page.title}\nURL: {page.url} (read just now)\n\n"
+            f"{_matching_parts(text, topic)}"
+        )
 
 
-def build_page_tools() -> list[StructuredTool]:
-    """Build the tools that search and read the indexed pages."""
+def build_page_tools(message: str = "") -> list[StructuredTool]:
+    """Build the tools that search and read CMU pages for one user message."""
     return [
         StructuredTool.from_function(
             coroutine=_search_pages,
@@ -136,11 +227,12 @@ def build_page_tools() -> list[StructuredTool]:
             args_schema=SearchPagesArgs,
         ),
         StructuredTool.from_function(
-            coroutine=_read_page,
+            coroutine=_PageReader(message).read,
             name=_READ_PAGE_TOOL_NAME,
             description=(
-                "Read the full indexed text of a search result when the returned "
-                "passage is incomplete or missing a detail."
+                "Read a full CMU page: a search result whose passage is incomplete, "
+                "or a linked cmu.edu page that may have an answer the search results "
+                "lack. It cannot open files such as PDFs or pages that need a login."
             ),
             args_schema=ReadPageArgs,
         ),

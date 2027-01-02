@@ -18,6 +18,7 @@ import hashlib
 import heapq
 import json
 import logging
+import re
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
@@ -42,6 +43,8 @@ from .extract import (
     to_passages,
 )
 from .keywords import KeywordIndex
+from .links import address_key
+from .live import USER_AGENT
 
 logger = logging.getLogger(__name__)
 
@@ -66,7 +69,6 @@ _RETRY_DELAY = timedelta(minutes=15)
 
 _FETCH_TIMEOUT_SECONDS = 20.0
 _MAX_CONCURRENT_FETCHES = 4
-_USER_AGENT = "campus-page-indexer/1.0"
 # Larger responses are skipped. The largest page in the list is about 150 KB.
 _MAX_PAGE_BYTES = 3 * 1024 * 1024
 
@@ -84,6 +86,8 @@ _UNREADABLE_PAGE_LIFETIME = timedelta(days=14)
 # Results that each ranking contributes to the combined one, and the constant that limits how much the first places count. 60 is the usual value.
 _COMBINED_CANDIDATES = 60
 _RANK_OFFSET = 60
+
+_LINK_RE = re.compile(r"\[([^\[\]]*)\]\((https?://[^)\s]+)\)")
 
 _Vector = npt.NDArray[np.float32]
 
@@ -180,8 +184,8 @@ async def _read_official_page(
         raise ValueError("the page is too large")
     if "text/calendar" in response.headers.get("content-type", ""):
         return _Page(url, "Academic Calendar", parse_calendar(response.text))
-    title, sections = parse_html(response.text, str(response.url))
-    return _Page(url, title, sections, entry.get("max_passages"))
+    page = parse_html(response.text, str(response.url))
+    return _Page(url, page.title, page.sections, entry.get("max_passages"))
 
 
 def _official_entries() -> list[dict[str, Any]]:
@@ -198,7 +202,7 @@ async def _read_official_pages() -> _Fetched:
     async with httpx.AsyncClient(
         timeout=_FETCH_TIMEOUT_SECONDS,
         follow_redirects=True,
-        headers={"User-Agent": _USER_AGENT},
+        headers={"User-Agent": USER_AGENT},
     ) as client:
 
         async def read(entry: dict[str, Any]) -> _Page | None:
@@ -341,6 +345,11 @@ class _Contents:
         self._keywords = KeywordIndex(
             f"{p.title}\n{p.heading}\n{p.topic or p.text}" for p in self.passages
         )
+        self.link_keys = {
+            address_key(url)
+            for passage in self.passages
+            for _, url in _LINK_RE.findall(passage.text)
+        }
 
     def search(
         self, query: str, target: _Vector, *, limit: int, min_score: float
@@ -442,12 +451,17 @@ class PageIndex:
 
     def page_text(self, url: str) -> str:
         """Return the indexed text of a page, or an empty string."""
+        key = address_key(url)
         parts = (
             f"## {p.heading}\n{p.text}" if p.heading else p.text
             for p in self._passages
-            if p.url.rstrip("/") == url.strip().rstrip("/")
+            if address_key(p.url) == key
         )
         return "\n\n".join(dict.fromkeys(parts))
+
+    def links_to(self, url: str) -> bool:
+        """Return whether the address comes from an indexed page or its links."""
+        return address_key(url) in self._contents.link_keys
 
     def _lacks_guide(self) -> bool:
         """Check whether the index is missing the student guide.

@@ -15,6 +15,7 @@ from langchain_core.tools import BaseTool, ToolException
 
 from . import tool_cache
 from .guards import strip_block_markers
+from .knowledge import PageReadError
 from .maps.inference import SHOW_MAP_TOOL_NAME
 from .memory import FORGET_TOOL, is_internal_memory_tool
 from .prompts import is_routing_tool
@@ -85,6 +86,8 @@ async def _request_data(tool: BaseTool, call: ToolCall) -> str | None:
             # Passing the full tool call returns a ToolMessage.
             # Its `status` field reports MCP errors.
             raw = await tool.ainvoke({**call, "type": "tool_call"})
+    except PageReadError:
+        raise
     except ToolException as exc:
         logger.warning("tool %s returned an error: %.300s", name, exc)
         return None
@@ -109,7 +112,8 @@ async def _request_data(tool: BaseTool, call: ToolCall) -> str | None:
 async def _get_data(tool: BaseTool | None, call: ToolCall) -> str | None:
     """Return fresh cached data, a live result, or stale data after a failed lookup.
 
-    Return None if the lookup fails and no usable cached result exists.
+    Return None if the lookup fails and no usable cached result exists. Raise
+    PageReadError if a CMU page cannot be read.
     """
     name, arguments = call["name"], call["args"]
     if tool is None:
@@ -127,9 +131,15 @@ async def _get_data(tool: BaseTool | None, call: ToolCall) -> str | None:
 async def _run_data_tool(tool: BaseTool | None, call: ToolCall) -> ToolOutcome:
     """Run a data tool and wrap its result as untrusted data."""
     name = call["name"]
-    result = await _get_data(tool, call)
+    notice = _failure_notice(name)
+    try:
+        result = await _get_data(tool, call)
+    except PageReadError as exc:
+        # The model needs the reason to decide whether to link to the page.
+        logger.warning("tool %s could not read a page: %s", name, exc)
+        result, notice = None, f"{exc} Do NOT guess what the page says."
     # Remove block markers so that a result cannot end the untrusted block early.
-    shown = strip_block_markers(_failure_notice(name) if result is None else result)
+    shown = strip_block_markers(notice if result is None else result)
     if len(shown) > _RESULT_MAX_CHARS:
         shown = shown[:_RESULT_MAX_CHARS] + _TRUNCATION_MARKER
     wrapped = (

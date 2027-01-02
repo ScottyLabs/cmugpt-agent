@@ -85,7 +85,7 @@ async def plan_turn(
     search_pages = page_index().ready and "guide" not in disabled
     if search_pages:
         tools = [tool for tool in tools if tool_group(tool.name) != "guide"]
-        tools.extend(build_page_tools())
+        tools.extend(build_page_tools(user_input.query))
     if "maps" not in disabled:
         tools.append(build_show_map_tool())
     if store is not None and user_input.user_id:

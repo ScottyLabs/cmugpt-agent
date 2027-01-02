@@ -384,14 +384,16 @@ async def test_answer_continues_when_the_search_fails(campus: FakeCampus) -> Non
 def test_html_keeps_links_and_drops_menus() -> None:
     html = """
       <title>Housing</title>
-      <nav><ul><li>Menu<li>More</ul></nav>
+      <nav><ul><li><a href="/dining/#hours">Menu</a><li>More</ul></nav>
       <h2>Repairs</h2><p>Use the <a href="/portal">portal</a>.</p>
       <footer>Contact</footer>"""
-    title, sections = extract.parse_html(html, "https://cmu.test/housing/")
+    title, sections, links = extract.parse_html(html, "https://cmu.test/housing/")
     assert title == "Housing"
     assert to_passages(sections) == [
         Section("Repairs", "Use the [portal](https://cmu.test/portal).")
     ]
+    # Menus still lead to other pages.
+    assert links == ["https://cmu.test/dining/", "https://cmu.test/portal"]
 
 
 def test_table_stays_in_one_passage_with_its_header() -> None:
@@ -402,7 +404,7 @@ def test_table_stays_in_one_passage_with_its_header() -> None:
         )
         return f"<table><tr><th>Jan {day}</th></tr>{rows}</table>"
 
-    _, sections = extract.parse_html(
+    _, sections, _ = extract.parse_html(
         f"<h1>Hours</h1>{week(4)}{week(11)}", "https://a.test"
     )
     first, second = to_passages(sections)
