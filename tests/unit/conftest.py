@@ -11,7 +11,7 @@ import pytest
 import uvicorn
 
 from cmugpt import openai_api, tool_cache
-from cmugpt.knowledge import index
+from cmugpt.knowledge import index, links
 
 
 @pytest.fixture(autouse=True)
@@ -25,6 +25,7 @@ def _offline(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MCP_SERVER_URL", "")
     monkeypatch.setenv("ANSWER_CHECK_RATE", "0")
     monkeypatch.setattr(index, "_index", index.PageIndex())
+    monkeypatch.setattr(links, "_DEPARTMENTS", {})
     # The client of an earlier test belongs to an event loop that is now closed.
     monkeypatch.setattr(openai_api, "_client", None)
     tool_cache.clear()

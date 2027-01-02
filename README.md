@@ -89,6 +89,7 @@ cmugpt-agent/
 │   │
 │   ├── knowledge/              # Searchable index of CMU pages
 │   │   ├── pages.json          #   Official pages to index
+│   │   ├── departments.json    #   Home pages of schools and departments
 │   │   ├── extract.py          #   Page and calendar text, split into passages
 │   │   ├── index.py            #   Refresh, storage, and search
 │   │   ├── keywords.py         #   Keyword search
@@ -337,7 +338,9 @@ Changes to `pages.json` take effect when the service restarts, and the index ref
 
 ### Pages outside the index
 
-The index also covers about 3,000 CMU pages that are linked from the listed ones. They are refreshed weekly. If a search does not return the answer, the model can open up to three other CMU pages for each message.
+The index also covers about 5,000 other CMU pages. Some are linked from the listed pages, and the others belong to the schools and departments in `knowledge/departments.json`, with up to 80 pages for each. To add a department, add its home page to that file. These pages are refreshed weekly, which takes about half an hour.
+
+If a search does not return the answer, the model can open up to three other CMU pages for each message.
 
 Pages can contain hidden instructions, so `live.py` opens only public HTTPS pages on `cmu.edu`. The address must come from the index, the user's message, or a page already opened for the same answer. Keep these restrictions when you change this code.
 

@@ -4,10 +4,12 @@ Name lookups and HTTP responses are faked, so nothing here reaches the network.
 """
 
 import asyncio
+import json
 import socket
 import time
 from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -456,13 +458,18 @@ async def test_slow_sites_do_not_hold_up_the_other_pages(
     web.add(f"{_PAGE}pool", "<p>It opens at 7.</p>")
     pages = index.page_index()
 
+    others_are_saved = asyncio.Event()
+
     async def stop(_seconds: float) -> None:
+        await others_are_saved.wait()
         raise asyncio.CancelledError
 
     saved: list[list[str]] = []
 
     async def save() -> None:
         saved.append([page.url for page in pages._linked])
+        if len(saved) == 2:
+            others_are_saved.set()
 
     monkeypatch.setattr(links, "_wait", stop)
     monkeypatch.setattr(pages, "_save", save)
@@ -479,7 +486,8 @@ async def test_slow_sites_do_not_hold_up_the_other_pages(
 
     monkeypatch.setattr(links, "_wait", wait)
     await pages._refresh_linked_pages([])
-    assert [page.url for page in pages._linked][2:] == [f"{slow}/a", f"{slow}/b"]
+    urls = {page.url for page in pages._linked}
+    assert urls == {_PAGE, f"{_PAGE}pool", f"{slow}/a", f"{slow}/b"}
     assert not pages._linked_pages_are_stale()
 
 
@@ -503,8 +511,7 @@ async def test_pages_for_students_are_read_first(
     indexed = [f"{root}/hub/", f"{root}/hub/calendar/"]
     async for _ in links.find_linked_pages(indexed, found):
         pass
-    paths = [request.url.path for request in web.requests]
-    assert [path for path in paths if path != "/robots.txt"] == [
+    assert _paths(web) == [
         "/hub/forms.html",
         "/hub/tuition.html",
         "/math/seminars",
@@ -583,6 +590,204 @@ async def test_one_page_cannot_stop_a_crawl(
         f"[a](https://www.cmu.edu/broken) [b]({long_name}) [Gym]({_PAGE})"
     )
     assert [page.url for page in pages._linked] == [_PAGE]
+
+
+async def test_crawl_saves_one_stage_at_a_time(
+    web: FakeWeb, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _embed_by_word(monkeypatch, "gym")
+    slow = "https://guides.cmu.edu"
+    web.pages[f"{slow}/robots.txt"] = httpx.Response(
+        200, text="User-agent: *\nCrawl-delay: 10\n"
+    )
+    for root in (slow, "https://www.cmu.edu"):
+        web.add(f"{root}/a", f'<p>Part 1 at {root}. <a href="{root}/b">Next</a></p>')
+        web.add(f"{root}/b", f"<p>Part 2 at {root}.</p>")
+    pages = index.page_index()
+    active = saves = 0
+
+    async def save() -> None:
+        nonlocal active, saves
+        active += 1
+        assert active == 1
+        # The other sites finish their next stage in the meantime.
+        await asyncio.sleep(0.01)
+        active -= 1
+        saves += 1
+
+    async def wait(_seconds: float) -> None:
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(links, "_wait", wait)
+    monkeypatch.setattr(pages, "_save", save)
+    await _refresh_links(f"[a]({slow}/a) [b](https://www.cmu.edu/a)")
+    assert len(pages._linked) == saves == 4
+
+
+async def test_failed_save_stops_the_crawl(
+    web: FakeWeb, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _embed_by_word(monkeypatch, "gym")
+    slow = "https://guides.cmu.edu"
+    web.pages[f"{slow}/robots.txt"] = httpx.Response(
+        200, text="User-agent: *\nCrawl-delay: 10\n"
+    )
+    web.add(f"{slow}/a", "<p>A guide.</p>")
+    web.add(_PAGE, "<p>The gym opens at 7.</p>")
+
+    async def save() -> None:
+        raise OSError
+
+    monkeypatch.setattr(index.page_index(), "_save", save)
+    with pytest.raises(OSError):
+        await _refresh_links(f"[a]({slow}/a) [Gym]({_PAGE})")
+    assert asyncio.all_tasks() == {asyncio.current_task()}
+
+
+def _paths(web: FakeWeb) -> list[str]:
+    """Return the paths of the pages that were requested, in order."""
+    paths = [request.url.path for request in web.requests]
+    return [path for path in paths if path != "/robots.txt"]
+
+
+async def test_departments_have_their_own_limit(
+    web: FakeWeb, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(links, "_MAX_LINKED_PAGES", 1)
+    monkeypatch.setattr(links, "_MAX_DEPARTMENT_PAGES", 3)
+    root = "https://www.cmu.edu"
+    monkeypatch.setattr(links, "_DEPARTMENTS", {"Science": [f"{root}/bio/"]})
+    names = ("about", "research/", "15-151", "minor", "apply", "degrees/bs")
+    menu = "".join(f'<a href="{root}/bio/{name}">x</a>' for name in names)
+    web.add(f"{root}/bio/", f"<nav>{menu}</nav><p>Biology.</p>")
+    for name in names:
+        web.add(f"{root}/bio/{name}", f"<p>About {name}.</p>")
+    web.add(f"{root}/hub/forms", "<p>Forms.</p>")
+    found = [f"{root}/bio/about", f"{root}/hub/forms"]
+    stages = [s async for s in links.find_linked_pages([f"{root}/hub/"], found)]
+    # The link to the department did not use the only slot for other pages.
+    assert _paths(web) == ["/hub/forms", "/bio/", "/bio/minor", "/bio/apply"]
+    assert sum(len(stage) for stage in stages) == 4
+
+
+async def test_other_department_pages_use_the_remaining_room(
+    web: FakeWeb, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = "https://design.cmu.edu"
+    monkeypatch.setattr(links, "_MAX_DEPARTMENT_PAGES", 4)
+    monkeypatch.setattr(links, "_DEPARTMENTS", {"Arts": [root]})
+    names = ("about", "events/", "51-101-course", "minor", "history")
+    menu = "".join(f'<a href="{root}/{name}">x</a>' for name in names)
+    web.add(root + "/", f"<nav>{menu}</nav><p>Design.</p>")
+    for name in names:
+        web.add(f"{root}/{name}", f"<p>About {name}.</p>")
+    web.add(f"{root}/minor", f'<p>The <a href="{root}/degrees">degrees</a>.</p>')
+    async for _ in links.find_linked_pages([], []):
+        pass
+    # The page about degrees does not exist, so it leaves room for another page.
+    assert _paths(web) == ["/", "/minor", "/degrees", "/about", "/51-101-course"]
+
+
+async def test_slow_department_keeps_its_limit(
+    web: FakeWeb, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = "https://www.cs.cmu.edu"
+    monkeypatch.setattr(links, "_MAX_DEPARTMENT_PAGES", 3)
+    monkeypatch.setattr(links, "_DEPARTMENTS", {"CS": [f"{root}/"]})
+    web.pages[f"{root}/robots.txt"] = httpx.Response(
+        200, text="User-agent: *\nCrawl-delay: 10\n"
+    )
+    menu = "".join(f'<a href="{root}/degree{n}">x</a>' for n in range(9))
+    web.add(f"{root}/", f"<nav>{menu}</nav><p>Computer science.</p>")
+    for number in range(9):
+        web.add(f"{root}/degree{number}", "<p>A degree.</p>")
+    waits: list[float] = []
+
+    async def wait(seconds: float) -> None:
+        waits.append(seconds)
+
+    monkeypatch.setattr(links, "_wait", wait)
+    # A link from another page does not take the place of a program.
+    async for _ in links.find_linked_pages([], [f"{root}/partnerships"]):
+        pass
+    assert _paths(web) == ["/", "/degree0", "/degree1"]
+    assert waits == [10.0] * 3
+
+
+async def test_department_pages_found_late_are_read(
+    web: FakeWeb, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    slow, quick = "https://www.cs.cmu.edu", "https://www.ri.cmu.edu"
+    monkeypatch.setattr(links, "_DEPARTMENTS", {"CS": [f"{slow}/", f"{quick}/"]})
+    web.pages[f"{slow}/robots.txt"] = httpx.Response(
+        200, text="User-agent: *\nCrawl-delay: 10\n"
+    )
+    # The link is on the last level of the slow site that is read.
+    monkeypatch.setattr(links, "_DEPARTMENT_DEPTH", 2)
+    web.add(f"{slow}/", f'<p>Our <a href="{slow}/degrees">degrees</a>.</p>')
+    web.add(f"{slow}/degrees", f'<p>A <a href="{quick}/masters">master\'s</a>.</p>')
+    web.add(f"{quick}/", "<p>Robotics.</p>")
+    web.add(f"{quick}/masters", "<p>The master's in robotics.</p>")
+    others_are_read = asyncio.Event()
+
+    async def wait(_seconds: float) -> None:
+        await others_are_read.wait()
+
+    monkeypatch.setattr(links, "_wait", wait)
+    found: list[str] = []
+    empty = 0
+    async for pages in links.find_linked_pages([], []):
+        found += pages
+        # The last stages of the quick site are empty.
+        empty += not pages
+        if empty == links._LINK_DEPTH + links._DEPARTMENT_DEPTH - 1:
+            others_are_read.set()
+    assert found == [f"{quick}/", f"{slow}/", f"{slow}/degrees", f"{quick}/masters"]
+
+
+async def test_student_pages_linked_from_departments_are_read(
+    web: FakeWeb, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = "https://www.cmu.edu"
+    monkeypatch.setattr(links, "_DEPARTMENTS", {"Science": [f"{root}/math/"]})
+    monkeypatch.setattr(links, "_MAX_LINKED_PAGES", 1)
+    monkeypatch.setattr(links, "_MAX_OTHER_PAGES", 1)
+    names = ("hub/menu", "hub/billing", "hub/tuition", "giving-day/about")
+    menu = "".join(f'<a href="{root}/{name}">x</a>' for name in names)
+    web.add(f"{root}/math/", f"<nav>{menu}</nav><p>Math.</p>")
+    for name in names:
+        web.add(f"{root}/{name}", f"<p>About {name}.</p>")
+    indexed = [f"{root}/hub/"]
+    async for _ in links.find_linked_pages(indexed, [f"{root}/hub/menu"]):
+        pass
+    # They have a limit of their own, and come only from indexed sections.
+    assert _paths(web) == ["/hub/menu", "/math/", "/hub/billing"]
+
+
+def test_pages_belong_to_the_closest_department() -> None:
+    departments = ("cmu.edu/dietrich", "cmu.edu/dietrich/english")
+    root = "https://www.cmu.edu"
+    for path, department in (
+        ("/dietrich/english/minor.html", "cmu.edu/dietrich/english"),
+        ("/dietrich/english-minor.html", "cmu.edu/dietrich"),
+        ("/dietrich/?a=1", "cmu.edu/dietrich"),
+        ("/hub/", None),
+    ):
+        assert links._department_of(root + path, departments) == department
+
+
+def test_listed_departments_are_usable() -> None:
+    listed = Path(links.__file__).with_name("departments.json").read_text("utf-8")
+    urls = [url for school in json.loads(listed).values() for url in school]
+    assert len(urls) == len({links.address_key(url) for url in urls})
+    # A home page that the crawler skips would leave out its whole department.
+    assert links._new_pages(urls, set()) == urls
+
+
+def test_index_php_does_not_change_an_address() -> None:
+    addresses = ("/mhci", "/index.php/mhci", "/index%2ephp/mhci", "/index%2Ephp/mhci/")
+    keys = {links.address_key(f"https://www.hcii.cmu.edu{a}") for a in addresses}
+    assert keys == {"hcii.cmu.edu/mhci"}
 
 
 @pytest.mark.parametrize("delay", ["\u00b2", "9" * 400, "9" * 5_000])

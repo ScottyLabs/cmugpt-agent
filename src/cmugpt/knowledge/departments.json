@@ -1,0 +1,72 @@
+{
+  "College of Engineering": [
+    "https://bme.engineering.cmu.edu/",
+    "https://cee.engineering.cmu.edu/",
+    "https://www.cheme.engineering.cmu.edu/",
+    "https://www.ece.cmu.edu/",
+    "https://engineering.cmu.edu/",
+    "https://epp.engineering.cmu.edu/",
+    "https://www.meche.engineering.cmu.edu/",
+    "https://mse.engineering.cmu.edu/",
+    "https://www.cmu.edu/iii/",
+    "https://www.cmu.edu/ini/"
+  ],
+  "College of Fine Arts": [
+    "https://www.architecture.cmu.edu/",
+    "https://art.cmu.edu/",
+    "https://cfa.cmu.edu/",
+    "https://www.design.cmu.edu/",
+    "https://drama.cmu.edu/",
+    "https://www.cmu.edu/cfa/music/"
+  ],
+  "Dietrich College of Humanities and Social Sciences": [
+    "https://www.cmu.edu/cmist/",
+    "https://www.cmu.edu/dietrich",
+    "https://www.cmu.edu/information-systems/",
+    "https://www.cmu.edu/dietrich/ehpp/",
+    "https://www.cmu.edu/dietrich/gened/",
+    "https://www.cmu.edu/dietrich/english/",
+    "https://www.cmu.edu/dietrich/history/",
+    "https://www.cmu.edu/dietrich/hsp/",
+    "https://www.cmu.edu/dietrich/lcal/",
+    "https://www.cmu.edu/dietrich/philosophy/",
+    "https://www.cmu.edu/dietrich/psychology/",
+    "https://www.cmu.edu/dietrich/sds/",
+    "https://www.cmu.edu/dietrich/statistics-datascience/",
+    "https://www.cmu.edu/dietrich/academics/economics"
+  ],
+  "Heinz College of Information Systems and Public Policy": [
+    "https://www.heinz.cmu.edu/"
+  ],
+  "Mellon College of Science": [
+    "https://www.cmu.edu/bio/",
+    "https://www.cmu.edu/chemistry/",
+    "https://www.cmu.edu/hpp/",
+    "https://www.cmu.edu/math/",
+    "https://www.cmu.edu/mcs",
+    "https://www.cmu.edu/ni/",
+    "https://www.cmu.edu/physics/"
+  ],
+  "School of Computer Science": [
+    "https://www.cs.cmu.edu/",
+    "https://www.csd.cmu.edu/",
+    "https://hcii.cmu.edu/",
+    "https://lti.cmu.edu/",
+    "https://www.ml.cmu.edu/",
+    "https://www.ri.cmu.edu/",
+    "https://s3d.cmu.edu/",
+    "https://www.cmu.edu/cbd/"
+  ],
+  "Tepper School of Business": [
+    "https://www.cmu.edu/mscf",
+    "https://www.cmu.edu/tepper"
+  ],
+  "Programs across schools": [
+    "https://etc.cmu.edu/",
+    "https://ideate.cmu.edu/",
+    "https://www.cmu.edu/compbio/",
+    "https://www.cmu.edu/interdisciplinary/",
+    "https://www.cmu.edu/pier/",
+    "https://www.cmu.edu/pre-law/"
+  ]
+}

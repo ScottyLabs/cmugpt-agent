@@ -19,6 +19,7 @@ keywords find details such as names and room numbers.
 """
 
 import asyncio
+import contextlib
 import hashlib
 import heapq
 import json
@@ -651,17 +652,27 @@ class PageIndex:
         """
         links += [url for p in self._passages for _, url in _LINK_RE.findall(p.text)]
         found: dict[str, Passage] = {}
-        async for pages in find_linked_pages([p.url for p in self._passages], links):
-            read_at = datetime.now(UTC)
-            for url, page in pages.items():
-                found[url] = _linked_passage(url, page, read_at)
-            oldest = read_at - _UNREADABLE_PAGE_LIFETIME
-            earlier = [p for p in self._linked if p.url not in found]
-            linked = [*found.values(), *(p for p in earlier if p.read_at > oldest)]
-            added = await self._embed_missing(linked)
-            await asyncio.to_thread(self.replace, self._passages, self._vectors, linked)
-            logger.info("indexed %d linked pages, %d of them new", len(linked), added)
-            await self._save()
+        stages = find_linked_pages([p.url for p in self._passages], links)
+        # Stop reading other pages if one stage cannot be saved.
+        async with contextlib.aclosing(stages):
+            async for pages in stages:
+                read_at = datetime.now(UTC)
+                for url, page in pages.items():
+                    found[url] = _linked_passage(url, page, read_at)
+                oldest = read_at - _UNREADABLE_PAGE_LIFETIME
+                earlier = [p for p in self._linked if p.url not in found]
+                linked = [*found.values(), *(p for p in earlier if p.read_at > oldest)]
+                # Saving writes every page again, so skip a stage that changes nothing.
+                if not pages and len(linked) == len(self._linked):
+                    continue
+                added = await self._embed_missing(linked)
+                await asyncio.to_thread(
+                    self.replace, self._passages, self._vectors, linked
+                )
+                logger.info(
+                    "indexed %d linked pages, %d of them new", len(linked), added
+                )
+                await self._save()
         self._crawled_at = datetime.now(UTC)
         await self._save_crawl_time()
 
