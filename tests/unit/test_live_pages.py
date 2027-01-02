@@ -7,14 +7,14 @@ import asyncio
 import socket
 import time
 from collections.abc import AsyncIterator, Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
 import numpy as np
 import pytest
 
-from cmugpt.knowledge import extract, index, live, tool
+from cmugpt.knowledge import extract, index, links, live, tool
 from cmugpt.knowledge.extract import Section
 from cmugpt.knowledge.index import Passage
 from cmugpt.knowledge.keywords import KeywordIndex
@@ -327,6 +327,217 @@ async def test_long_page_returns_the_parts_that_match(web: FakeWeb) -> None:
     assert "The massage fee is $30." in text
     assert "This page is long" in text
     assert len(text) < 12_000
+
+
+def _embed_by_word(monkeypatch: pytest.MonkeyPatch, *words: str) -> list[str]:
+    """Embed a text by the words it contains, and return the embedded texts."""
+    embedded: list[str] = []
+
+    async def embed(texts: list[str], _timeout: float) -> list[index._Vector]:
+        embedded.extend(texts)
+        return [
+            np.array([word in text.lower() for word in words], np.float32)
+            for text in texts
+        ]
+
+    monkeypatch.setattr(index, "_embed", embed)
+    return embedded
+
+
+async def _refresh_links(text: str, *menu_links: str) -> index.PageIndex:
+    """Index one page with the given text, and read the pages it leads to."""
+    [vector] = await index._embed([text], 1)
+    _index_page(text, vector)
+    pages = index.page_index()
+    await pages._refresh_linked_pages(list(menu_links))
+    return pages
+
+
+async def test_linked_pages_are_read_two_links_deep(
+    web: FakeWeb, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    embedded = _embed_by_word(monkeypatch, "massage", "pool")
+    root = "https://www.cmu.edu"
+    web.add(f"{root}/a", f'<h1>Massage</h1><p>Book it <a href="{root}/b">here</a>.</p>')
+    web.add(
+        f"{root}/b",
+        f'<nav><a href="{root}/c">More</a></nav><h1>Pool</h1><p>Swim.</p>',
+    )
+    web.add(f"{root}/c", "<p>Three links away.</p>")
+    web.add(f"{root}/menu", "<p>Linked only from a menu.</p>")
+    web.redirect(f"{root}/old", "/a")
+    web.redirect(f"{root}/self", "/indexed/")
+    web.add(f"{root}/indexed/", "<p>Already in the index.</p>")
+    pages = await _refresh_links(
+        f"[A]({root}/a) [old]({root}/old) [self]({root}/self) [gone]({root}/gone) "
+        f"[file]({root}/a.pdf) [draft](https://cms-staging.andrew.cmu.edu/a) "
+        "[shop](https://example.com/a)",
+        f"{root}/menu",
+    )
+    urls = {page.url for page in pages._linked}
+    assert urls == {f"{root}/a", f"{root}/b", f"{root}/menu"}
+    assert "\nMassage\nBook it here." in embedded
+    hosts = {request.headers["host"] for request in web.requests}
+    assert hosts == {"www.cmu.edu"}
+    assert not any(request.url.path.endswith(".pdf") for request in web.requests)
+    # The model can open a page two links away without reading the first one.
+    assert "Swim." in await _reader()(f"{root}/b")
+
+
+async def test_linked_pages_survive_an_outage_for_a_while(
+    web: FakeWeb, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _embed_by_word(monkeypatch, "gym")
+    web.add(_PAGE, "<p>The gym opens at 7.</p>")
+    pages = await _refresh_links(f"[Gym]({_PAGE})")
+    assert not pages._linked_pages_are_stale()
+    web.pages.clear()
+    await pages._refresh_linked_pages([])
+    assert [page.url for page in pages._linked] == [_PAGE]
+    monkeypatch.setattr(index, "_UNREADABLE_PAGE_LIFETIME", timedelta())
+    await pages._refresh_linked_pages([])
+    assert pages._linked == []
+
+
+async def test_crawling_rules_of_a_site_are_followed(
+    web: FakeWeb, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _embed_by_word(monkeypatch, "gym")
+    root = "https://guides.cmu.edu"
+    web.pages[f"{root}/robots.txt"] = httpx.Response(
+        200, text="User-agent: *\nCrawl-delay: 10\n  Disallow: /search?\n"
+    )
+    for name in ("a", "b", "search"):
+        web.add(f"{root}/{name}", "<p>A guide.</p>")
+    waits: list[float] = []
+
+    async def wait(seconds: float) -> None:
+        waits.append(seconds)
+
+    monkeypatch.setattr(links, "_wait", wait)
+    pages = await _refresh_links(f"[a]({root}/a) [b]({root}/b) [s]({root}/search?q=x)")
+    assert [page.url for page in pages._linked] == [f"{root}/a", f"{root}/b"]
+    assert "/search" not in {request.url.path for request in web.requests}
+    assert waits == [10.0, 10.0]
+
+    # A slow site does not hold up the others.
+    monkeypatch.setattr(links, "_MAX_SITE_DELAY_SECONDS", 10)
+    allowed, _ = await links._allowed_pages([f"{root}/a", f"{root}/b", _PAGE])
+    assert allowed == [f"{root}/a", _PAGE]
+
+
+async def test_slow_sites_do_not_hold_up_the_other_pages(
+    web: FakeWeb, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _embed_by_word(monkeypatch, "gym")
+    slow = "https://guides.cmu.edu"
+    web.pages[f"{slow}/robots.txt"] = httpx.Response(
+        200, text="User-agent: *\nCrawl-delay: 10\n"
+    )
+    web.add(f"{slow}/a", f'<p>A guide with a <a href="{slow}/b">second part</a>.</p>')
+    web.add(f"{slow}/b", "<p>The second part.</p>")
+    web.add(_PAGE, f'<p>The <a href="{_PAGE}pool">pool</a>.</p>')
+    web.add(f"{_PAGE}pool", "<p>It opens at 7.</p>")
+    pages = index.page_index()
+
+    async def stop(_seconds: float) -> None:
+        raise asyncio.CancelledError
+
+    saved: list[list[str]] = []
+
+    async def save() -> None:
+        saved.append([page.url for page in pages._linked])
+
+    monkeypatch.setattr(links, "_wait", stop)
+    monkeypatch.setattr(pages, "_save", save)
+    monkeypatch.setattr(pages, "_crawled_at", None)
+    with pytest.raises(asyncio.CancelledError):
+        await _refresh_links(f"[a]({slow}/a) [Gym]({_PAGE})")
+    # The pages on other sites are saved in two stages, and the next start crawls again.
+    assert saved == [[_PAGE], [_PAGE, f"{_PAGE}pool"]]
+    assert pages._linked_pages_are_stale()
+
+    async def wait(_seconds: float) -> None:
+        # Pages that were read earlier stay in the index during a crawl.
+        assert f"{_PAGE}pool" in {page.url for page in pages._linked}
+
+    monkeypatch.setattr(links, "_wait", wait)
+    await pages._refresh_linked_pages([])
+    assert [page.url for page in pages._linked][2:] == [f"{slow}/a", f"{slow}/b"]
+    assert not pages._linked_pages_are_stale()
+
+
+async def test_pages_for_students_are_read_first(
+    web: FakeWeb, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(links, "_MAX_LINKED_PAGES", 3)
+    root = "https://www.cmu.edu"
+    found = [
+        f"{root}/{path}"
+        for path in (
+            "math/seminars",
+            "hub/news/2026/",
+            "math/about/faculty/",
+            "hr/benefits/",
+            "hub/forms.html",
+            "math/courses",
+            "hub/tuition.html",
+        )
+    ]
+    indexed = [f"{root}/hub/", f"{root}/hub/calendar/"]
+    async for _ in links.find_linked_pages(indexed, found):
+        pass
+    paths = [request.url.path for request in web.requests]
+    assert [path for path in paths if path != "/robots.txt"] == [
+        "/hub/forms.html",
+        "/hub/tuition.html",
+        "/math/seminars",
+    ]
+
+
+async def test_excerpt_is_shown_only_if_it_may_be_better(
+    web: FakeWeb, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _embed_by_word(monkeypatch, "massage", "shuttle")
+    web.add(_PAGE, "<title>Massage</title><p>Massage costs $30.</p>")
+    await _refresh_links(f"The shuttle leaves at 9. [More]({_PAGE})")
+
+    block, urls = await tool.find_passages("How much is a massage?")
+    assert "Massage costs $30." in block and _PAGE in urls
+    block, _ = await tool.find_passages("When does the shuttle leave?")
+    assert "leaves at 9" in block and "other CMU pages" not in block
+    # Common words do not count as a keyword match.
+    vector = np.array([0.5, 1.0], np.float32)
+    found = index.page_index()._contents.search(
+        "What is this?", vector, limit=4, min_score=0.3, linked_margin=0.05
+    )
+    assert found.passages and not found.linked
+    assert "Massage costs $30." in await tool._search_pages("massage price")
+
+
+async def test_keywords_find_a_detail_deep_in_a_page(
+    web: FakeWeb, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Every page and every query has the same embedding.
+    _embed_by_word(monkeypatch, "")
+    filler = f"<p>{'Other text about the building. ' * 20}</p>" * 20
+    for name in ("dining", "parking"):
+        web.add(f"https://www.cmu.edu/{name}", f"<title>{name}</title>{filler}")
+    web.add(
+        "https://www.cmu.edu/printing",
+        f"<title>Printing</title>{filler}<h2>Porter Hall</h2><p>Room A7</p>{filler}",
+    )
+    await _refresh_links(
+        "[a](https://www.cmu.edu/dining) [b](https://www.cmu.edu/parking) "
+        "[c](https://www.cmu.edu/printing) The gym opens at 7."
+    )
+    result = await index.page_index().search(
+        "Where is the printer in Porter Hall?", limit=1, min_score=0.3, timeout=1
+    )
+    [match] = result.linked
+    assert match.passage.url == "https://www.cmu.edu/printing"
+    assert "Room A7" in match.passage.text
+    assert len(match.passage.text) <= index._EXCERPT_CHARS
 
 
 def test_keyword_scores() -> None:

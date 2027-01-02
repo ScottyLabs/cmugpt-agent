@@ -11,7 +11,7 @@ Bark has two services:
 - The Surface ([cmugpt-surface](https://git.cmu.dev/ScottyLabs/cmugpt-surface)) is the web application and its server. It authenticates users, stores chats, and forwards each message to the Agent.
 - The Agent (this repository) answers each message. It runs a LangGraph agent that calls models through OpenRouter and uses the campus tools the question needs. The checked answer is streamed back to the Surface.
 
-Campus data comes from the CMU MCP server ([mcp-server](https://git.cmu.dev/ScottyLabs/mcp-server)), which provides tools for maps, courses, dining, the student guide, and PRT buses over the Model Context Protocol. The Agent also keeps its own searchable index of the student guide and about 380 official CMU pages, and it can open other CMU pages. OpenAI provides embeddings for memory and page retrieval, as well as content moderation. PostgreSQL stores user memory, the page index, and daily model usage costs. Semantic search over user memory uses the pgvector extension.
+Campus data comes from the CMU MCP server ([mcp-server](https://git.cmu.dev/ScottyLabs/mcp-server)), which provides tools for maps, courses, dining, the student guide, and PRT buses over the Model Context Protocol. The Agent also keeps its own searchable index of the student guide and about 380 official CMU pages, and it can open other CMU pages up to two links away from them. OpenAI provides embeddings for memory and page retrieval, as well as content moderation. PostgreSQL stores user memory, the page index, and daily model usage costs. Semantic search over user memory uses the pgvector extension.
 
 ```mermaid
 flowchart TB
@@ -30,7 +30,7 @@ flowchart TB
     agent --> mcp
     agent --> openai
     agent --> postgres
-    agent -->|once a day| pages
+    agent -->|"daily refresh, linked pages"| pages
 
     style agent stroke-width:3px
 ```
@@ -90,9 +90,9 @@ cmugpt-agent/
 │   ├── knowledge/              # Searchable index of CMU pages
 │   │   ├── pages.json          #   Official pages to index
 │   │   ├── extract.py          #   Page and calendar text, split into passages
-│   │   ├── index.py            #   Daily refresh, storage, and search
+│   │   ├── index.py            #   Refresh, storage, and search
 │   │   ├── keywords.py         #   Keyword search
-│   │   ├── links.py            #   Comparison of page addresses
+│   │   ├── links.py            #   Discovery of linked CMU pages
 │   │   ├── live.py             #   Reading of CMU pages outside the index
 │   │   └── tool.py             #   The guide_search_pages and guide_read_page tools
 │   │
@@ -270,10 +270,10 @@ curl -s localhost:5055/api/health
 ```
 
 ```json
-{"status":"ok","commit":null,"memory":{"backend":"postgres","initialized":true,"semantic_search":true,"embedding_model":"text-embedding-3-large","ready":true},"campus_tools":{"configured":true,"connected":true,"count":28},"campus_pages":{"ready":true,"passages":3025,"read_at":"2026-12-31T23:24:32.638225-05:00"}}
+{"status":"ok","commit":null,"memory":{"backend":"postgres","initialized":true,"semantic_search":true,"embedding_model":"text-embedding-3-large","ready":true},"campus_tools":{"configured":true,"connected":true,"count":28},"campus_pages":{"ready":true,"passages":3025,"linked_pages":3099,"read_at":"2026-12-31T23:24:32.638225-05:00"}}
 ```
 
-`commit` is the deployed commit, or `null` when `COMMIT_HASH` is unset, as in local development. `backend` is `in-memory` when `DATABASE_URL` is unset, and `semantic_search` is `false` when `OPENAI_API_KEY` is unset. `campus_tools` shows whether the MCP session is open and how many tools the server publishes. `campus_pages` shows the size of the page index and when it was last refreshed. The first build takes about two minutes, or about five minutes through the relay. An MCP outage does not change the status, because the service still answers without campus data. If the memory store cannot be queried, the endpoint returns HTTP 503 with `"status": "degraded"`.
+`commit` is the deployed commit, or `null` when `COMMIT_HASH` is unset, as in local development. `backend` is `in-memory` when `DATABASE_URL` is unset, and `semantic_search` is `false` when `OPENAI_API_KEY` is unset. `campus_tools` shows whether the MCP session is open and how many tools the server publishes. `campus_pages` shows the size of the page index and when it was last refreshed. The first build of the listed pages takes about two minutes, or about five minutes through the relay. The linked pages are then added in stages over about half an hour. An MCP outage does not change the status, because the service still answers without campus data. If the memory store cannot be queried, the endpoint returns HTTP 503 with `"status": "degraded"`.
 
 ## API
 
@@ -337,7 +337,7 @@ Changes to `pages.json` take effect when the service restarts, and the index ref
 
 ### Pages outside the index
 
-If a search does not return the answer, the model can open up to three other CMU pages for each message.
+The index also covers about 3,000 CMU pages that are linked from the listed ones. They are refreshed weekly. If a search does not return the answer, the model can open up to three other CMU pages for each message.
 
 Pages can contain hidden instructions, so `live.py` opens only public HTTPS pages on `cmu.edu`. The address must come from the index, the user's message, or a page already opened for the same answer. Keep these restrictions when you change this code.
 

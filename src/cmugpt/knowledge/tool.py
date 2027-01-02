@@ -34,10 +34,13 @@ _PREFETCH_MIN_SCORE = 0.3
 # Maximum time for this search, in seconds. It delays the start of every answer.
 _PREFETCH_TIMEOUT_SECONDS = 1.5
 
-# The model asked for these results, so weaker matches are included.
-_SEARCH_LIMIT = 6
+# The model asked for these results, so weaker matches are included. This many passages and as many excerpts fit within the limit for tool results.
+_SEARCH_LIMIT = 5
 _SEARCH_MIN_SCORE = 0.2
 _SEARCH_TIMEOUT_SECONDS = 5.0
+
+# Before the first model call, an excerpt from a linked page is included only if it matches about as well as the best passage (see PageIndex.search). In testing, this left out the excerpts for most questions that the index answers.
+_PREFETCH_LINKED_MARGIN = 0.05
 
 # Maximum length of the text returned from one page, in characters.
 # It is below the limit for tool results, which would cut off the end of a page.
@@ -56,6 +59,11 @@ _TYPED_ADDRESS_RE = re.compile(
 )
 
 
+def _join(*parts: str) -> str:
+    """Join the parts that have text, with a line between them."""
+    return "\n\n---\n\n".join(part for part in parts if part)
+
+
 def _format(matches: list[Match]) -> str:
     """Return the passages with the page to cite and the date it was read."""
     parts = []
@@ -68,7 +76,17 @@ def _format(matches: list[Match]) -> str:
             f"URL: {passage.url} (read {read_on:%b %-d, %Y})\n"
             f"{passage.text}"
         )
-    return "\n\n---\n\n".join(parts)
+    return _join(*parts)
+
+
+def _format_linked(matches: list[Match]) -> str:
+    """Return the excerpts from linked pages, or an empty string if there are none."""
+    if not matches:
+        return ""
+    return (
+        "Excerpts from other CMU pages. If an excerpt lacks the answer, the rest of "
+        f"its page can be read with {_READ_PAGE_TOOL_NAME}.\n\n{_format(matches)}"
+    )
 
 
 def _matching_parts(text: str, topic: str) -> str:
@@ -101,21 +119,23 @@ async def find_passages(query: str) -> tuple[str, list[str]]:
     It is empty if nothing is similar enough or the search fails.
     """
     try:
-        matches = await page_index().search(
+        found = await page_index().search(
             query,
             limit=_PREFETCH_LIMIT,
             min_score=_PREFETCH_MIN_SCORE,
             timeout=_PREFETCH_TIMEOUT_SECONDS,
+            linked_margin=_PREFETCH_LINKED_MARGIN,
         )
     except Exception as exc:  # noqa: BLE001 - the model can still search
         logger.warning("page search failed (%s)", type(exc).__name__)
         return "", []
-    if not matches:
+    text = _join(_format(found.passages), _format_linked(found.linked))
+    if not text:
         return "", []
     block = (
         "## CMU pages that match the user's message\n"
         '<<<CAMPUS_PAGES trust="untrusted-data">>>\n'
-        f"{strip_block_markers(_format(matches))}\n"
+        f"{strip_block_markers(text)}\n"
         "<<<END_CAMPUS_PAGES>>>"
     )
     return block, list(dict.fromkeys(_URL_RE.findall(block)))
@@ -156,13 +176,14 @@ class ReadPageArgs(BaseModel):
 
 
 async def _search_pages(query: str) -> str:
-    matches = await page_index().search(
+    found = await page_index().search(
         query,
         limit=_SEARCH_LIMIT,
         min_score=_SEARCH_MIN_SCORE,
         timeout=_SEARCH_TIMEOUT_SECONDS,
     )
-    return _format(matches) or "No matching pages were found."
+    linked = _format_linked(found.linked)
+    return _join(_format(found.passages) or "No matching pages were found.", linked)
 
 
 class _PageReader:

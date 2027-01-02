@@ -179,7 +179,7 @@ _PAGES_GUIDANCE = (
     "calendar, registration, housing, maintenance, dining plans, IDs, printing, "
     "wifi, library and gym hours, health, parking, shuttles, offices, clubs, and "
     "policies. The context message already has the passages that best match the "
-    "user's message. Answer from "
+    "user's message, and it can also have excerpts from other CMU pages. Answer from "
     "them when they state the answer. When they lack a detail that the user asked for, "
     "read the page most likely to have it with `guide_read_page`. If no page fits, "
     "search, and then read the most likely page in the results. If that page lacks the "

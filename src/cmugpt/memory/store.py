@@ -306,13 +306,19 @@ async def _setup_postgres_store(store: Any, db_url: str) -> None:
                 "cost_usd double precision NOT NULL, "
                 "PRIMARY KEY (day, user_id))"
             )
-            # Campus page passages and their embeddings (see knowledge/index.py).
+            # Campus page passages, descriptions of linked pages, and their embeddings (see knowledge/index.py).
+            for table in ("campus_passages", "campus_linked_pages"):
+                await conn.execute(
+                    f"CREATE TABLE IF NOT EXISTS agent_memory.{table} ("
+                    "key text PRIMARY KEY, url text NOT NULL, title text NOT NULL, "
+                    "heading text NOT NULL, body text NOT NULL, "
+                    "read_at timestamptz NOT NULL, topic text NOT NULL, "
+                    "embedding real[] NOT NULL)"
+                )
+            # The time at which the linked pages were last read completely.
             await conn.execute(
-                "CREATE TABLE IF NOT EXISTS agent_memory.campus_passages ("
-                "key text PRIMARY KEY, url text NOT NULL, title text NOT NULL, "
-                "heading text NOT NULL, body text NOT NULL, "
-                "read_at timestamptz NOT NULL, topic text NOT NULL, "
-                "embedding real[] NOT NULL)"
+                "CREATE TABLE IF NOT EXISTS agent_memory.campus_crawl ("
+                "finished_at timestamptz NOT NULL)"
             )
         finally:
             await conn.execute("SELECT pg_advisory_unlock(%s)", (_PG_SETUP_LOCK_ID,))

@@ -8,12 +8,14 @@ import asyncio
 import tomllib
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import httpx
 import numpy as np
+import psycopg
 import pytest
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.routing import APIRoute
@@ -82,8 +84,8 @@ def campus(port: int, monkeypatch: pytest.MonkeyPatch) -> FakeCampus:
 
 
 async def _find(pages: index.PageIndex, query: str) -> list[str]:
-    matches = await pages.search(query, limit=4, min_score=0.3, timeout=5)
-    return [match.passage.text for match in matches]
+    result = await pages.search(query, limit=4, min_score=0.3, timeout=5)
+    return [match.passage.text for match in result.passages]
 
 
 async def test_search_finds_the_matching_page(
@@ -212,6 +214,10 @@ async def test_page_taken_off_the_list_is_removed_at_startup(
     async with serve(campus.app, port):
         await pages.refresh()
         # The list has changed since the index was saved, which is still current.
+        now = datetime.now(UTC)
+        linked = index.Passage("https://www.cmu.edu/pool/", "", "", "Pool", now)
+        vectors = pages._vectors | {linked.key: np.array(_vector("pool"), np.float32)}
+        pages.replace(pages._passages, vectors, [linked])
         monkeypatch.setattr(index, "_official_entries", lambda: [gym])
         with pytest.raises(asyncio.CancelledError):
             await pages.keep_current()
@@ -321,14 +327,37 @@ async def test_saved_copy_is_loaded_after_a_restart(
         saved = index.PageIndex()
         await saved.load()
         try:
-            await index.PageIndex().refresh()
+            # PostgreSQL rejects NUL characters, which a few pages contain.
+            campus.pages["gym"] = "<h1>Gym</h1><p>The gym\0 opens at 7.</p>"
+            pages = index.PageIndex()
+            await pages.refresh()
+            pool = index.Passage(
+                "https://www.cmu.edu/pool/", "Pool", "", "Swim", datetime.now(UTC)
+            )
+            vectors = pages._vectors | {pool.key: np.array(_vector("pool"), np.float32)}
+            pages.replace(pages._passages, vectors, [pool])
+            await pages._save()
             campus.embedded.clear()
             restarted = index.PageIndex()
             await restarted.load()
             assert restarted.ready and campus.embedded == []
             assert await _find(restarted, "gym") == ["The gym opens at 7."]
+            assert restarted._linked == [pool]
+            assert restarted._crawled_at == pages._crawled_at is not None
+
+            # A linked page that cannot be stored does not affect the listed pages.
+            gym = [p for p in pages._passages if "gym" in p.text]
+            broken = replace(pool, text="\0")
+            vectors = pages._vectors | {broken.key: pages._vectors[pool.key]}
+            pages.replace(gym, vectors, [broken])
+            with pytest.raises(psycopg.DataError):
+                await pages._save()
+            await restarted.load()
+            assert restarted._passages == gym
+            assert restarted._linked == [pool]
         finally:
             await saved._save()
+            await saved._save_crawl_time()
             await memory.close_store()
 
 
