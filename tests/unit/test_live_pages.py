@@ -589,10 +589,15 @@ async def test_source_that_matches_better_gets_more_room(
     assert "Part 2." in following and "Part 3." not in following
     assert "No other words." in last
 
+    _fill_index(monkeypatch, listed | {"p1": 0.67}, linked)
+    block, _ = await tool.PageLookup("parking permit").prefetch()
+    assert "About p2." in block and "About p3." not in block
+    assert block.count("Part ") == 4 and "/last" in block
+
     _fill_index(monkeypatch, listed | {"p1": 0.72}, linked)
     block, _ = await tool.PageLookup("parking permit").prefetch()
     assert "About p3." in block and "About p4." not in block
-    assert block.count("Part ") == 2 and "/next" not in block
+    assert block.count("Part ") == 3 and "/next" in block and "/last" not in block
 
     _fill_index(monkeypatch, {"p1": 0.9, "p2": 0.8}, {"far": (0.6, "No such words.")})
     block, _ = await tool.PageLookup("parking permit").prefetch()
@@ -891,6 +896,9 @@ def test_listed_departments_and_offices_are_usable() -> None:
         ("/bio/undergraduate/", True),
         ("/bio/people/", False),
         ("/library/people/a-librarian", True),
+        # Anyone with an account can publish a personal page.
+        ("/~professor/advising", False),
+        ("/%7Eprofessor/advising", False),
     ],
 )
 def test_only_pages_for_students_are_followed(path: str, expected: bool) -> None:
@@ -982,6 +990,28 @@ async def test_slow_encoding_is_not_used(web: FakeWeb) -> None:
     started = time.perf_counter()
     await read_page(_PAGE)
     assert time.perf_counter() - started < 2.0
+
+
+async def test_redirect_to_a_personal_page_is_not_indexed(web: FakeWeb) -> None:
+    web.redirect(_PAGE, "https://www.cs.cmu.edu/~someone/")
+    web.add("https://www.cs.cmu.edu/~someone/", "<p>A personal page.</p>")
+    assert [s async for s in links.find_linked_pages([], [_PAGE]) if s] == []
+
+
+def test_repeated_words_in_an_address_are_checked_quickly() -> None:
+    start = time.perf_counter()
+    assert links._new_pages([f"{_PAGE}{'news' * 20_000}!"], set())
+    assert time.perf_counter() - start < 1
+    # The parser leaves such a link out.
+    page = extract.parse_html(f'<a href="/{"a" * 3_000}">A</a>', _PAGE)
+    assert page.links == [] and page.sections[0].text == "A"
+
+
+def test_many_small_pieces_are_parsed_quickly() -> None:
+    start = time.perf_counter()
+    page = extract.parse_html("<h1>Gym</h1>" + "<b>a</b> " * 150_000, _PAGE)
+    assert len(page.sections[1].text) == 2 * 150_000 - 1
+    assert time.perf_counter() - start < 5
 
 
 def test_broken_links_are_parsed_quickly() -> None:

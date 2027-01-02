@@ -42,9 +42,12 @@ _SEARCH_MIN_SCORE = 0.2
 _SEARCH_TIMEOUT_SECONDS = 5.0
 
 # What to show before the first model call when a linked page is close to the best passage: the number of passages, and the most characters from each linked page.
-# Whichever source matches better gets more room. On 395 practice questions this showed the answer 309 times, compared with 293 for four passages and short excerpts, with less text.
-_LINKED_IS_BETTER = (1, (3_000, 1_000, 1_000, 1_000))
-_LINKED_IS_CLOSE = (3, (2_000,))
+# Whichever source matches better gets more room. On 432 practice questions this showed the answer 346 times, compared with 300 for four passages and short excerpts, with less text.
+_LINKED_IS_MUCH_BETTER = (1, (3_000, 1_000, 1_000, 1_000))
+_LINKED_IS_BETTER = (2, (3_000, 1_000, 1_000, 1_000))
+_LINKED_IS_CLOSE = (3, (2_000, 1_000))
+# How much higher the similarity of a linked page that is much better has to be.
+_MUCH_BETTER_MARGIN = 0.05
 
 # Maximum length of the text returned from one page, in characters.
 # It is below the limit for tool results, which would cut off the end of a page.
@@ -247,10 +250,13 @@ class PageLookup:
         count, limits = _PREFETCH_LIMIT, ()
         if any(match.is_close for match in found.linked):
             best_passage = max((match.score for match in found.passages), default=0.0)
-            best_linked = max(match.score for match in found.linked)
-            count, limits = (
-                _LINKED_IS_BETTER if best_linked > best_passage else _LINKED_IS_CLOSE
-            )
+            lead = max(match.score for match in found.linked) - best_passage
+            if lead > _MUCH_BETTER_MARGIN:
+                count, limits = _LINKED_IS_MUCH_BETTER
+            elif lead > 0:
+                count, limits = _LINKED_IS_BETTER
+            else:
+                count, limits = _LINKED_IS_CLOSE
         text = _join(
             *self._passages([match.passage for match in found.passages[:count]]),
             self._linked(found.linked, limits),

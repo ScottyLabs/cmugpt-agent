@@ -50,6 +50,8 @@ _HEADING_TAGS = frozenset(("h1", "h2", "h3", "h4"))
 PASSAGE_MAX_CHARS = 1_500
 # Shorter sections are joined with the next one.
 _PASSAGE_MIN_CHARS = 300
+# Longer links are left out. Filtering thousands of them would block other requests.
+_MAX_LINK_CHARS = 2_000
 
 
 @dataclass
@@ -77,7 +79,7 @@ class _PageParser(HTMLParser):
     """Collect the title, headings, visible text, and links of an HTML page."""
 
     url: str
-    title: str = ""
+    title_parts: list[str] = field(default_factory=list)
     sections: list[Section] = field(default_factory=lambda: [Section("", "")])
     # A dictionary keeps the order of the links and drops repeated ones.
     links: dict[str, None] = field(default_factory=dict)
@@ -91,6 +93,8 @@ class _PageParser(HTMLParser):
         self._link = ""
         self._heading = False
         self._in_title = False
+        # Text that was not added to the section yet. Adding each piece on its own would take quadratic time.
+        self._pieces: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         target = self._target(dict(attrs).get("href")) if tag == "a" else ""
@@ -106,6 +110,7 @@ class _PageParser(HTMLParser):
         elif tag in _HEADING_TAGS:
             # A link around a heading would be split between two sections.
             self._link = ""
+            self._end_text()
             self.sections[-1].text = self.sections[-1].text.removesuffix("[")
             self.sections.append(Section("", ""))
             self._heading = True
@@ -127,13 +132,14 @@ class _PageParser(HTMLParser):
             self._add(f"]({self._link})")
             self._link = ""
         elif tag in _HEADING_TAGS:
+            self._end_text()
             self._heading = False
         elif tag == "table":
             self._start_table_or_text()
 
     def handle_data(self, data: str) -> None:
         if self._in_title:
-            self.title += data
+            self.title_parts.append(data)
         elif not self._skip_depth:
             self._add(data)
 
@@ -143,6 +149,7 @@ class _PageParser(HTMLParser):
         This helps keep header rows with their data, which preserves context such as
         the day that each column of opening hours applies to.
         """
+        self._end_text()
         self.sections.append(Section(self.sections[-1].heading, ""))
 
     def _target(self, href: str | None) -> str:
@@ -156,7 +163,8 @@ class _PageParser(HTMLParser):
             return ""
         # Brackets would end the Markdown link early.
         target = target.replace("[", "%5B").replace("]", "%5D")
-        return target if target.startswith("http") else ""
+        is_usable = target.startswith("http") and len(target) <= _MAX_LINK_CHARS
+        return target if is_usable else ""
 
     def _open_link(self, target: str) -> None:
         """Start a Markdown link, so that answers can point to forms and portals."""
@@ -165,11 +173,21 @@ class _PageParser(HTMLParser):
             self._add("[")
 
     def _add(self, text: str) -> None:
-        section = self.sections[-1]
+        self._pieces.append(text)
+
+    def _end_text(self) -> None:
+        """Add the collected text to the heading or the text of the section."""
+        text = "".join(self._pieces)
+        self._pieces.clear()
         if self._heading:
-            section.heading += text
+            self.sections[-1].heading += text
         else:
-            section.text += text
+            self.sections[-1].text += text
+
+    def close(self) -> None:
+        """Finish parsing, and add the text that is left."""
+        super().close()
+        self._end_text()
 
 
 def _tidy(text: str) -> str:
@@ -194,7 +212,9 @@ def parse_html(html: str, url: str) -> ParsedPage:
     parser.feed(html.replace("\0", ""))
     parser.close()
     sections = [Section(_tidy(s.heading), _tidy(s.text)) for s in parser.sections]
-    return ParsedPage(" ".join(parser.title.split()), sections, list(parser.links))
+    return ParsedPage(
+        " ".join("".join(parser.title_parts).split()), sections, list(parser.links)
+    )
 
 
 def parse_markdown(markdown: str) -> list[Section]:

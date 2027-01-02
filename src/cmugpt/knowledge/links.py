@@ -32,9 +32,10 @@ _MAX_SITES = 500
 _MAX_SITE_DELAY_SECONDS = 600
 
 _CMU_HOST_RE = re.compile(r"(?:[a-z0-9-]{1,63}\.)*cmu\.edu")
-# Files and sign-in pages cannot be read, and staging pages are drafts.
+# Files and sign-in pages cannot be read, and staging pages are drafts. Anyone with an account can publish a personal page, so the index does not include them.
 _UNSUITABLE_RE = re.compile(
     r"//(?:login|cms-staging\.andrew)\.cmu\.edu|"
+    r"/(?:~|%7e)|andrew\.cmu\.edu/(?:user|afs)/|"
     r"\.(?:pdf|docx?|xlsx?|pptx?|zip|ics|mp4|png|jpe?g|gif)(?:\?|$)",
     re.IGNORECASE,
 )
@@ -42,7 +43,8 @@ _UNSUITABLE_RE = re.compile(
 # or donors. In a sample of 1,800 linked pages, 6% of these pages were for students,
 # compared with 63% of the others.
 _NOT_FOR_STUDENTS_RE = re.compile(
-    r"/(?:[a-z-]*news[a-z-]*|friday-email|stories|archives?|people|directory|bios?|media|press|"
+    # The lookahead keeps the time linear for a part that repeats "news" many times.
+    r"/(?:(?=[a-z-]*news)[a-z-]*+|friday-email|stories|archives?|people|directory|bios?|media|press|"
     # The staff page of an office says whom students can contact.
     r"[a-z-]*faculty|(?<!/about/)(?<!/contact/)[a-z-]*staff|hr|finance|procurement[a-z]*|leadership|"
     r"alumni|engage|giving|donors?|employers?|vendors?|brand|marketing[a-z-]*)"
@@ -344,7 +346,10 @@ class _Crawl:
         """Return the pages that no other address has led to."""
         new: dict[str, LivePage] = {}
         for url, page in pages.items():
-            if address_key(page.url) not in self._read:
+            # A suitable address can redirect to an unsuitable one.
+            if address_key(page.url) not in self._read and not (
+                _UNSUITABLE_RE.search(page.url)
+            ):
                 self._read.add(address_key(page.url))
                 new[url] = page
         return new
