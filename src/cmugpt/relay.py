@@ -49,7 +49,7 @@ _MAX_BODY_BYTES = {
 
 # Embedding bytes the relay forwards per rate-limit window, across all clients.
 # Embeddings are the only billed requests, so this limit caps the relay's cost.
-_EMBEDDING_BYTES_PER_WINDOW = 256 * 1024
+_EMBEDDING_BYTES_PER_WINDOW = 640 * 1024
 
 _TIMEOUT_SECONDS = 30.0
 _RATE_WINDOW_SECONDS = 60.0

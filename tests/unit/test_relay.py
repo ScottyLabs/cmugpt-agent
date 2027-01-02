@@ -286,11 +286,11 @@ def test_embedding_budget(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(relay, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     large = _body_of_size("text-embedding-3-large", 100 * 1024)
 
-    statuses = [_post("/v1/embeddings", large).status_code for _ in range(3)]
+    statuses = [_post("/v1/embeddings", large).status_code for _ in range(7)]
     assert_equal(
         statuses,
-        [HTTPStatus.OK, HTTPStatus.OK, HTTPStatus.TOO_MANY_REQUESTS],
-        "third 100 KiB request exceeds the 256 KiB budget",
+        [HTTPStatus.OK] * 6 + [HTTPStatus.TOO_MANY_REQUESTS],
+        "seventh 100 KiB request exceeds the 640 KiB budget",
     )
 
     # Moderation does not count toward the budget, and small embeddings still fit.
@@ -303,7 +303,7 @@ def test_embedding_budget(monkeypatch: pytest.MonkeyPatch) -> None:
     # The budget is available again in the next window.
     clock[0] += 60.0
     assert_equal(_post("/v1/embeddings", large).status_code, HTTPStatus.OK, "next")
-    assert_equal(len(seen), 5, "only forwarded requests reach OpenAI")
+    assert_equal(len(seen), 9, "only forwarded requests reach OpenAI")
 
 
 async def test_openai_client_works_through_the_relay(

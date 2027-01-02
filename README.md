@@ -393,7 +393,7 @@ uv run cmugpt-outage-check
 
 Only the production deployment stores the OpenAI API key. Staging and preview deployments send their embedding and moderation requests to the production relay at <https://cmugpt-agent-relay-main.scottylabs.net>, and they authenticate with the relay token stored as `OPENAI_API_KEY` in their profiles. The relay forwards each accepted request to OpenAI with the production API key.
 
-The relay accepts only `text-embedding-3-large` and `omni-moderation-latest`. Across all clients, it forwards up to 60 requests and 256 KiB of embedding requests per minute, and it rejects embedding requests larger than 128 KiB. The relay instances in staging and previews do not forward requests, and `/api/health` on each relay reports whether it forwards.
+The relay accepts only `text-embedding-3-large` and `omni-moderation-latest`. Across all clients, it forwards up to 60 requests and 640 KiB of embedding requests per minute, and it rejects embedding requests larger than 128 KiB. The relay instances in staging and previews do not forward requests, and `/api/health` on each relay reports whether it forwards.
 
 To rotate the relay token, store the same new value as `OPENAI_RELAY_TOKEN` in `prod` and as `OPENAI_API_KEY` in `staging` and `preview`.
 
