@@ -15,8 +15,6 @@ import asyncio
 import hashlib
 import json
 import logging
-import math
-from array import array
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
@@ -26,6 +24,8 @@ from typing import Any
 from urllib.parse import urlparse
 
 import httpx
+import numpy as np
+import numpy.typing as npt
 
 from .. import openai_api
 from ..mcp_client import get_connection
@@ -76,6 +76,8 @@ _GUIDE_URL = "https://cmu.guide"
 
 # A page is removed if it could not be fetched for this long.
 _UNREADABLE_PAGE_LIFETIME = timedelta(days=14)
+
+_Vector = npt.NDArray[np.float32]
 
 
 @dataclass(frozen=True)
@@ -141,7 +143,7 @@ class _Fetched:
         return passage.url in self.unavailable and passage.read_at > oldest
 
 
-async def _embed(texts: list[str], timeout: float) -> list["array[float]"]:
+async def _embed(texts: list[str], timeout: float) -> list[_Vector]:
     """Return the embedding of each text."""
     response = await openai_api.post(
         "embeddings",
@@ -149,7 +151,10 @@ async def _embed(texts: list[str], timeout: float) -> list["array[float]"]:
         timeout=timeout,
     )
     response.raise_for_status()
-    return [array("f", entry["embedding"]) for entry in response.json()["data"]]
+    return [
+        np.array(entry["embedding"], dtype=np.float32)
+        for entry in response.json()["data"]
+    ]
 
 
 async def _read_official_page(
@@ -310,9 +315,11 @@ class PageIndex:
 
     def __init__(self) -> None:
         self._passages: list[Passage] = []
+        # One row for each passage.
+        self._matrix = np.empty((0, _EMBED_DIMS), np.float32)
         # Vectors by passage key. Vectors from an interrupted refresh are kept,
         # so that the next attempt continues where it stopped.
-        self._vectors: dict[str, array[float]] = {}
+        self._vectors: dict[str, _Vector] = {}
 
     @property
     def ready(self) -> bool:
@@ -332,14 +339,14 @@ class PageIndex:
             "read_at": self.read_at.isoformat() if self.read_at else None,
         }
 
-    def replace(
-        self, passages: Iterable[Passage], vectors: dict[str, "array[float]"]
-    ) -> None:
+    def replace(self, passages: Iterable[Passage], vectors: dict[str, _Vector]) -> None:
         """Replace the contents of the index."""
         # Two pages can share a passage key only if they are the same page.
         unique = {passage.key: passage for passage in passages}
         self._passages = list(unique.values())
-        self._vectors = {key: vectors[key] for key in unique}
+        self._matrix = np.array([vectors[key] for key in unique], np.float32)
+        # The vectors are views of the rows, so that they are stored only once.
+        self._vectors = {key: self._matrix[row] for row, key in enumerate(unique)}
 
     async def search(
         self, query: str, *, limit: int, min_score: float, timeout: float
@@ -351,27 +358,20 @@ class PageIndex:
         if not self.ready:
             return []
         [target] = await _embed([query], timeout)
-        ranked = sorted(
-            (
-                Match(passage, math.sumprod(target, self._vectors[passage.key]))
-                for passage in self._passages
-            ),
-            key=lambda match: match.score,
-            reverse=True,
-        )
+        similarity = np.asarray(self._matrix @ target, np.float32)
         per_page: Counter[str] = Counter()
         seen: set[tuple[str, str]] = set()
         matches: list[Match] = []
-        for match in ranked:
-            if match.score < min_score or len(matches) == limit:
+        for number in np.argsort(-similarity, kind="stable").tolist():
+            passage, score = self._passages[number], float(similarity[number])
+            if score < min_score or len(matches) == limit:
                 break
-            content = (match.passage.url, match.passage.text)
-            if content in seen:
+            if (passage.url, passage.text) in seen:
                 continue
-            seen.add(content)
-            per_page[match.passage.url] += 1
-            if per_page[match.passage.url] <= _MAX_PER_PAGE:
-                matches.append(match)
+            seen.add((passage.url, passage.text))
+            per_page[passage.url] += 1
+            if per_page[passage.url] <= _MAX_PER_PAGE:
+                matches.append(Match(passage, score))
         return matches
 
     def page_text(self, url: str) -> str:
@@ -461,10 +461,9 @@ class PageIndex:
         rows = [
             (
                 *(p.key, p.url, p.title, p.heading, p.text, p.read_at, p.topic),
-                list(vector),
+                self._vectors[p.key].tolist(),
             )
             for p in self._passages
-            if (vector := self._vectors[p.key])
         ]
         async with pool.connection() as conn, conn.transaction():
             await conn.execute("DELETE FROM agent_memory.campus_passages")
@@ -498,7 +497,7 @@ class PageIndex:
             )
             for row in rows
         }
-        vectors = {row["key"]: array("f", row["embedding"]) for row in rows}
+        vectors = {row["key"]: np.array(row["embedding"], np.float32) for row in rows}
         # Recompute the keys in case the way they are built has changed.
         self.replace(
             passages.values(), {p.key: vectors[key] for key, p in passages.items()}

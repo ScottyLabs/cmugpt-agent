@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import numpy as np
 import pytest
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.routing import APIRoute
@@ -375,7 +376,7 @@ def test_only_previews_turn_the_index_off() -> None:
 
 async def test_answer_continues_when_the_search_fails(campus: FakeCampus) -> None:
     passage = index.Passage("https://a.test", "A", "", "text", datetime.now(UTC))
-    index.page_index().replace([passage], {passage.key: index.array("f", [1.0])})
+    index.page_index().replace([passage], {passage.key: np.ones(1, np.float32)})
     # Nothing is listening on the port of the embeddings endpoint.
     assert await tool.find_passages("gym") == ("", [])
 
